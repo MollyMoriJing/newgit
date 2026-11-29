@@ -1661,8 +1661,8 @@ impl Attempt<'_> {
         // or not this lands, outside the db lock and inside the roots' hold:
         // copied in process, each landing's own ref dropped once the hold is.
         let mut placed = Vec::new();
-        for (target, borrow, commit) in &prepared.placements {
-            placed.extend(target.place(readers, login, commit, borrow)?);
+        for (target, borrow, commit, carried) in &prepared.placements {
+            placed.extend(target.place(readers, login, commit, borrow, *carried)?);
         }
         steps.mark("place");
         let landed = app.log.land_holding(app, prepared.landing, hold);
@@ -1840,7 +1840,7 @@ struct Prepared {
     /// Each commit waiting in the merger's landing, the repo it goes into
     /// before the landing is written down, and the repo it resolves
     /// against: where its tracker is.
-    placements: Vec<(Repo, Repo, String)>,
+    placements: Vec<(Repo, Repo, String, bool)>,
 }
 
 /// What landing `list` onto `base` writes down, and where its new commits
@@ -1944,16 +1944,20 @@ fn prepare(
             .get(tracker)
             .and_then(|step| repos::Store::parse(&step.to));
         match to {
-            None => placements.push((here.clone(), here, commit.clone())),
+            None => placements.push((here.clone(), here, commit.clone(), false)),
+            // A widening: into the store it is in now, named there by its
+            // landing ref, so the move copies the commit on with the rest of
+            // its refs (`Repo::copy_to`).
             Some(to) if to.includes(&here.store) => {
-                placements.push((here.clone(), here, commit.clone()));
+                let moves = to != here.store;
+                placements.push((here.clone(), here, commit.clone(), moves));
             }
             Some(to) if here.store.includes(&to) => {
                 let there = Repo {
                     store: to,
                     ..here.clone()
                 };
-                placements.push((there, here, commit.clone()));
+                placements.push((there, here, commit.clone(), false));
             }
             Some(_) => {
                 if here.waits_in_landing(by, commit) {

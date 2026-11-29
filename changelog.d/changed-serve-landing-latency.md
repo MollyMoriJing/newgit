@@ -12,7 +12,9 @@
   through one `git cat-file --batch-command` instead of a `--batch` and a
   `--batch-check`. A mirror's pull places its commits in process and
   shares its readers with the merge it lands. A commit copied into its
-  store gets no landing ref there: nothing collects the store while the
+  store gets no landing ref there (but in a widening, whose move copies
+  the tracker's refs on and needs the commit among them): nothing
+  collects the store while the
   merge holds its root, `git gc` keeps what any recent object reaches, and
   every later placement copies again what the store lacks. A mirror's
   pull checks a commit it copied into a landing whole, and brings the pack
