@@ -862,21 +862,24 @@ newgit starts comes from `git::command()`, and in a short-lived command
   the refs and loose objects on disk then, as a new Git would. What it
   reads once at its start it never reads again: config, the index,
   `objects/info/alternates`, and the packs it has open (still readable
-  after a `gc` deletes them). So names that read the index (`:path`) or
-  config (`@{upstream}`) are left to a new Git, and the `cat-file` is
-  started again after anything that can delete objects (`gc`, `prune`,
-  `repack`, a Git that runs hooks, a resource's hook) and after newgit
-  writes a repository's alternates itself.
+  after any process deletes them). So names that read the index (`:path`)
+  or config (`@{upstream}`) are left to a new Git. The `cat-file` watches
+  the repository's `objects/pack` (one `stat` per read) and is started
+  again once a pack it could have open is gone, whoever deleted it:
+  newgit's own `gc`, one a hook ran (`reference-transaction` runs on every
+  ref update), another process's. Packs only added (a fetch) are taken in
+  as they are. It is also started again after newgit writes a repository's
+  alternates itself.
 - An object read from a repository is kept for the rest of the command: an
-  id names its bytes. It is dropped when something that can delete objects
-  runs (`gc`, `prune`, `repack`, `maintenance`, a Git newgit cannot name, or
-  a resource's hook), or when the repository at that path is another
-  directory. Objects made but not yet written are never in it.
+  id names its bytes. One read from a pack is dropped once a pack seen
+  then is gone, one read while loose once its file is, and all of them
+  when the repository at that path is another directory. Objects made but
+  not yet written are never in it.
 - A merge base of two commit ids is asked once, and answers `--is-ancestor`
   both ways round: a commit's parents are part of its id. Only when both
-  ids are commits the repository has now (Git peels a tag's id; a `gc` may
-  have deleted one), and not in a shallow repository, whose cut a fetch
-  moves.
+  ids are commits the repository has now (Git peels a tag's id; one may
+  have been deleted since), and not in a shallow repository, whose cut a
+  fetch moves.
 - A listing or a config read (`for-each-ref`, `config --get`, `rev-list`,
   `notes list`) repeated with nothing written in between gets the answer Git
   gave. Every Git that is not on the list of reads is a write, from when it
@@ -887,10 +890,14 @@ newgit starts comes from `git::command()`, and in a short-lived command
   (an instance's, the store's, a repository's fetch lock) makes every kept
   answer old too: what that process wrote under it is read after.
 
-What another process does meanwhile is seen as before, except by a read this
-command already made and repeats with nothing written and no lock taken in
-between, which cannot tell that from the other process coming a moment
-later. Once a command starts a process it leaves running (a resource's
+What another process does meanwhile: refs and objects it adds are seen by
+every read the `cat-file` answers and every read not kept; objects it
+deletes read as gone, as above (objects a repository borrows through
+alternates are the exception: the other repository's packs are not
+watched); and a read this command already made and repeats, with nothing
+written and no lock another process takes taken in between, gets the
+earlier answer, which a command cannot tell from the other process coming
+a moment later. Once a command starts a process it leaves running (a resource's
 server, on `spawn` or `undo`), it answers nothing this way for the rest of
 its run: that process can run any Git at any time. `newgit serve`, the
 commands that run for long, and the `endpoint-*` steps serve runs in shared

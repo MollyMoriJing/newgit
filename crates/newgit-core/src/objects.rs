@@ -19,7 +19,7 @@ use std::sync::{Mutex, OnceLock};
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::error::{NewgitError, Result};
-use crate::git::reads::{Found, Session};
+use crate::git::reads::{Found, Packs, Session};
 
 /// The empty tree's id, which every SHA-1 repository has.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -413,13 +413,15 @@ impl Objects {
                 return Ok(answer);
             }
         }
-        if self.own.as_ref().is_some_and(|own| !own.current()) {
+        if self.own.as_mut().is_some_and(|own| !own.current()) {
             self.own = None;
         }
         if self.own.is_none() {
             let location = ["-C".to_owned(), self.repo.to_string()];
+            let packs = Packs::in_dir(self.objects_dir.join("pack").into_std_path_buf());
             self.own = Some(
-                Session::start(&location).map_err(|source| NewgitError::io(&self.repo, source))?,
+                Session::watching(&location, packs)
+                    .map_err(|source| NewgitError::io(&self.repo, source))?,
             );
         }
         let session = self.own.as_mut().expect("started above");
@@ -432,12 +434,18 @@ impl Objects {
     /// An object's type and body, or `None` when the repository lacks it.
     fn read_raw(&mut self, id: &str) -> Result<Option<(String, Vec<u8>)>> {
         let shares = crate::git::reads::answering();
-        if shares && let Some(found) = read_before(&self.repo, id) {
+        if shares
+            && id.len() == 40
+            && let Some(found) = read_before(&self.repo, &self.objects_dir, id)
+        {
             return Ok(Some(found));
         }
         let out = self.ask("contents", |session| session.contents(id))?;
-        if shares && let Some((kind, body)) = &out {
-            remember_read(&self.repo, id, kind, body);
+        if shares
+            && id.len() == 40
+            && let Some((kind, body)) = &out
+        {
+            remember_read(&self.repo, &self.objects_dir, id, kind, body);
         }
         Ok(out)
     }
@@ -1227,79 +1235,91 @@ fn temp_in_fan_out(fan_out: &Utf8Path) -> std::io::Result<tempfile::NamedTempFil
 /// Objects read from each repository by this command, while
 /// [`crate::git::reads`] answers reads: an id names its bytes, so what Git
 /// said an object is stays true for as long as the repository keeps it.
-/// It stops keeping it only in a `gc` or a `prune` ([`crate::git::reads::pruned`]),
-/// or when another repository is made at the same path. Only what Git
-/// read out is here: an object made in an [`Objects`] and not yet written
-/// is not in the repository.
+/// Whether it still does is looked at, not guessed: one read from a pack
+/// is kept while every pack seen then is still there ([`Packs`]), one read
+/// while loose while its file is; another repository made at the same path
+/// empties it. Only what Git read out is here: an object made in an
+/// [`Objects`] and not yet written is not in the repository.
 struct ReadBefore {
     identity: Option<crate::git::reads::Identity>,
-    pruned: u64,
-    objects: HashMap<String, (String, std::sync::Arc<Vec<u8>>)>,
+    packs: Packs,
+    /// By id: its kind, its bytes, and whether it was loose when read.
+    objects: HashMap<String, (String, std::sync::Arc<Vec<u8>>, bool)>,
     bytes: usize,
 }
 
 /// How many bytes of objects [`ReadBefore`] keeps, across repositories.
 const READ_BEFORE_LIMIT: usize = 256 << 20;
 
-static READ_BEFORE: std::sync::LazyLock<Mutex<(HashMap<Utf8PathBuf, ReadBefore>, usize)>> =
+type ReadBefores = (HashMap<Utf8PathBuf, ReadBefore>, usize);
+
+static READ_BEFORE: std::sync::LazyLock<Mutex<ReadBefores>> =
     std::sync::LazyLock::new(Default::default);
 
-fn read_before_lock() -> std::sync::MutexGuard<'static, (HashMap<Utf8PathBuf, ReadBefore>, usize)> {
+fn read_before_lock() -> std::sync::MutexGuard<'static, ReadBefores> {
     READ_BEFORE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What [`ReadBefore`] has of `repo` now, emptied first if the repository
-/// at that path is another one or a prune ran since.
+/// at that path is another one or a pack seen before is gone.
 fn read_before_of<'a>(
-    known: &'a mut (HashMap<Utf8PathBuf, ReadBefore>, usize),
+    known: &'a mut ReadBefores,
     repo: &Utf8Path,
+    objects_dir: &Utf8Path,
 ) -> &'a mut ReadBefore {
     let identity = crate::git::reads::identity(repo.as_str());
-    let pruned = crate::git::reads::pruned();
+    let fresh = || ReadBefore {
+        identity,
+        packs: Packs::in_dir(objects_dir.join("pack").into_std_path_buf()),
+        objects: HashMap::new(),
+        bytes: 0,
+    };
     let (repos, total) = known;
-    let entry = repos
-        .entry(repo.to_path_buf())
-        .or_insert_with(|| ReadBefore {
-            identity,
-            pruned,
-            objects: HashMap::new(),
-            bytes: 0,
-        });
-    if entry.identity != identity || entry.pruned != pruned || identity.is_none() {
+    let entry = repos.entry(repo.to_path_buf()).or_insert_with(fresh);
+    if entry.identity != identity || identity.is_none() || !entry.packs.kept() {
         *total -= entry.bytes;
-        *entry = ReadBefore {
-            identity,
-            pruned,
-            objects: HashMap::new(),
-            bytes: 0,
-        };
+        *entry = fresh();
     }
     entry
 }
 
-fn read_before(repo: &Utf8Path, id: &str) -> Option<(String, Vec<u8>)> {
+fn read_before(repo: &Utf8Path, objects_dir: &Utf8Path, id: &str) -> Option<(String, Vec<u8>)> {
     let mut known = read_before_lock();
-    let (kind, body) = read_before_of(&mut known, repo).objects.get(id)?;
-    Some((kind.clone(), body.as_ref().clone()))
+    let entry = read_before_of(&mut known, repo, objects_dir);
+    let (kind, body, loose) = entry.objects.get(id)?;
+    if !*loose || loose_path_in(objects_dir, id).exists() {
+        return Some((kind.clone(), body.as_ref().clone()));
+    }
+    // Deleted, or packed since: asked of Git again.
+    let (_, body, _) = entry.objects.remove(id)?;
+    entry.bytes -= body.len();
+    known.1 -= body.len();
+    None
 }
 
-fn remember_read(repo: &Utf8Path, id: &str, kind: &str, body: &[u8]) {
+fn remember_read(repo: &Utf8Path, objects_dir: &Utf8Path, id: &str, kind: &str, body: &[u8]) {
     let mut known = read_before_lock();
     if known.1 + body.len() > READ_BEFORE_LIMIT {
         return;
     }
-    let entry = read_before_of(&mut known, repo);
+    let loose = loose_path_in(objects_dir, id).exists();
+    let entry = read_before_of(&mut known, repo, objects_dir);
     if entry.identity.is_none() || entry.objects.contains_key(id) {
         return;
     }
     entry.bytes += body.len();
     entry.objects.insert(
         id.to_owned(),
-        (kind.to_owned(), std::sync::Arc::new(body.to_vec())),
+        (kind.to_owned(), std::sync::Arc::new(body.to_vec()), loose),
     );
     known.1 += body.len();
+}
+
+/// Where loose object `id` is under `objects_dir`.
+fn loose_path_in(objects_dir: &Utf8Path, id: &str) -> Utf8PathBuf {
+    objects_dir.join(&id[..2]).join(&id[2..])
 }
 
 /// Forget every object [`ReadBefore`] kept: the command is over.

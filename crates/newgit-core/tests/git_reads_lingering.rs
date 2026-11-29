@@ -1,6 +1,7 @@
-//! A process newgit starts and leaves running (a resource's server) may run
-//! any Git at any time, so from then on `newgit_core::git::reads` answers
-//! nothing: every read is Git's own, asked then.
+//! A process newgit starts and leaves running (a resource's server, through
+//! `Supervisor::start`) may run any Git at any time, so from then on
+//! `newgit_core::git::reads` answers nothing: every read is Git's own,
+//! asked then.
 //!
 //! On its own in this file: it turns answering off for the whole process.
 //!
@@ -50,7 +51,10 @@ fn after_a_lingering_process_every_read_is_gits() {
     newgit_git(&dir, &listing);
     newgit_git(&dir, &listing);
 
-    reads::lingering();
+    let supervisor = newgit_core::supervisor::Supervisor::new(dir.join("state"));
+    supervisor
+        .start("server", "sleep 30", &dir, &[], &dir.join("server.log"))
+        .expect("started");
     assert!(!reads::answering());
     // What the process left running does, unseen here.
     git(&dir, &["update-ref", "refs/heads/main", &first]);
@@ -64,5 +68,6 @@ fn after_a_lingering_process_every_read_is_gits() {
         before + 2,
         "each read asked Git"
     );
+    supervisor.stop("server", "TERM").expect("stopped");
     let _ = second;
 }
