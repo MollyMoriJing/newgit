@@ -708,6 +708,13 @@ impl Made {
         Ok(())
     }
 
+    /// `commit`, in `landing` (tracker `tracker`'s for this merger), at the
+    /// landing ref already set there: dropped with the rest unless it lands.
+    pub fn named(&mut self, landing: &Utf8Path, tracker: &str, commit: &str) {
+        self.commits
+            .push((tracker.to_owned(), commit.to_owned(), landing.to_owned()));
+    }
+
     /// Whether the server made `commit` for `tracker` here.
     pub fn has(&self, tracker: &str, commit: &str) -> bool {
         self.commits

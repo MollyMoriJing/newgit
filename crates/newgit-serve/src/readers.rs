@@ -8,8 +8,8 @@
 //!   written into its repository meanwhile (Git looks again for an object it
 //!   does not find).
 //! - **Ancestry is a walk** of first and other parents from the descendant,
-//!   which is how a merge asks it: is the head behind what lands, a few
-//!   commits on. A walk that runs out of commits without finding the
+//!   breadth first, which is how a merge asks it: is the head behind what
+//!   lands, a few commits on (a parent of the merge commit that lands). A walk that runs out of commits without finding the
 //!   ancestor is a no; one that goes on past [`WALK`] asks Git, whose
 //!   commit-graph answers a long history without reading it.
 //! - **The walk takes a commit's parents as it is stored.** Git does not
@@ -18,9 +18,14 @@
 //!   server makes neither, but in a repository that has either file every
 //!   ancestry question goes to Git. Replace refs need nothing: `cat-file`
 //!   reads the replacement, as `merge-base` does.
-//! - **Scoped to an attempt.** A repository's alternates are read once by
-//!   its `cat-file`, and a store moves only at a landing that changes the
-//!   definitions (an epoch), which an attempt never outlives.
+//! - **Kept while what they borrow holds.** A repository's alternates are
+//!   read once by its `cat-file`, and a store moves at a landing that
+//!   changes the definitions (an epoch) or first puts a seed tracker on a
+//!   branch. A merge's finish keeps its readers across its attempts while
+//!   the project's incarnation, epoch and every tracker's store are as when
+//!   they were opened (`merge::Reading`), and opens new ones otherwise; a
+//!   mirror's pull opens them before placing its commits and finishes with
+//!   them under the same rule.
 
 use std::collections::{HashMap, HashSet};
 
@@ -91,6 +96,32 @@ impl Readers {
             .map(|(id, _)| id)
     }
 
+    /// What commit `commit` pins in the repository at `dir`: each gitlink
+    /// in its `.newgit/pins`, by name, as `git ls-tree <commit>:.newgit/pins`
+    /// lists them ([`repos::pins_of`]). None when it has no pins, or the
+    /// commit cannot be read there.
+    pub fn pins(&mut self, dir: &Utf8Path, commit: &str) -> Vec<(String, String)> {
+        let Ok(objects) = self.at(dir) else {
+            return Vec::new();
+        };
+        let Ok(Some(tree)) = objects
+            .try_commit(commit)
+            .map(|found| found.map(|commit| commit.tree))
+        else {
+            return Vec::new();
+        };
+        let Ok(Some(pins)) = objects.subtree(&tree, ".newgit/pins") else {
+            return Vec::new();
+        };
+        objects
+            .tree(&pins)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| entry.mode == newgit_core::objects::GITLINK_MODE)
+            .map(|entry| (String::from_utf8_lossy(&entry.name).into_owned(), entry.id))
+            .collect()
+    }
+
     /// Whether the repository at `dir` holds commit `commit`.
     pub fn has_commit(&mut self, dir: &Utf8Path, commit: &str) -> bool {
         repos::store_exists(dir)
@@ -123,8 +154,11 @@ impl Readers {
     fn walk(&mut self, dir: &Utf8Path, ancestor: &str, descendant: &str) -> Option<bool> {
         let objects = self.at(dir).ok()?;
         let mut seen = HashSet::new();
-        let mut stack = vec![descendant.to_owned()];
-        while let Some(commit) = stack.pop() {
+        // Breadth first: the ancestor a merge asks about is a parent or two
+        // away, often the first parent of a merge commit whose other parent
+        // leads back through all of history.
+        let mut queue = std::collections::VecDeque::from([descendant.to_owned()]);
+        while let Some(commit) = queue.pop_front() {
             if commit == ancestor {
                 return Some(true);
             }
@@ -134,7 +168,7 @@ impl Readers {
             if seen.len() > WALK {
                 return None;
             }
-            stack.extend(objects.try_commit(&commit).ok()??.parents);
+            queue.extend(objects.try_commit(&commit).ok()??.parents);
         }
         Some(false)
     }

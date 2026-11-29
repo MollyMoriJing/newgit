@@ -33,7 +33,9 @@
 //! - **Readers resolve heads through it.** Lists and stores are read from
 //!   SQLite's rows, which change only by applying an entry, all at once.
 //! - **Group commit.** Landings that arrive together are written by one
-//!   `git fast-import`, each its own commit, and put in place together; when
+//!   move of the log's `main`, each its own commit (made in process, its
+//!   objects synced with one flush of the device), and put in place
+//!   together; when
 //!   that fails they are put in place one by one, so only the one at fault
 //!   is stuck. The first to arrive leads: it takes everything waiting, checks
 //!   each in order against what is there and what the batch lands before it,
@@ -91,6 +93,11 @@ pub struct Log {
     changed: Condvar,
     batches: AtomicU64,
     root_wait_ms: AtomicU64,
+    /// The leader's reader of the log, which writes each batch's commits
+    /// (`log::write_entries`): kept for [`queue::WRITER_USES`] batches, so
+    /// what it has read stays small, and dropped when the log is
+    /// collected.
+    writer: Mutex<Option<(newgit_core::objects::Objects, u32)>>,
     /// `NEWGIT_SERVE_FAULT_FILE`: while a line of the file it names says a
     /// fault point (`before-log-commit`, `after-log-commit`,
     /// `between-store-commits`, `before-rows`, `during-copy`), the process

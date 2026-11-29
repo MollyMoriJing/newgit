@@ -4,8 +4,8 @@
 //! between reinterprets a commit: an author in Latin-1, a message without a
 //! final newline, a signature whose continuation lines hold a lone space.
 //! So commits and trees are handled here as the bytes Git stores. Objects
-//! are read through one `git cat-file --batch` and written here as loose
-//! objects in Git's own format (a zlib stream of `<kind> <size>\0<body>` at
+//! are read through one `git cat-file --batch-command` and written here as
+//! loose objects in Git's own format (a zlib stream of `<kind> <size>\0<body>` at
 //! `objects/<2 hex>/<38 hex>`), each id worked out from the bytes written.
 //! The only Git formats implemented here are that, the layout of a commit's
 //! headers, and a tree's entries, which is what deciding "is this the same
@@ -207,17 +207,17 @@ pub type ModeId = (Vec<u8>, String);
 type PartsEdit = (Vec<Vec<u8>>, Option<ModeId>);
 
 /// One repository's objects: read through a long-lived `git cat-file
-/// --batch`, written in batches. Objects made here are readable at once,
-/// before they are written.
+/// --batch-command`, written in batches. Objects made here are readable at
+/// once, before they are written.
 pub struct Objects {
     repo: Utf8PathBuf,
     /// Where its loose objects go.
     objects_dir: Utf8PathBuf,
+    /// The one `git cat-file --batch-command`, started when first asked:
+    /// `contents` reads an object's body, `info` what a name resolves to
+    /// now, or whether an object is here, without reading its body. One
+    /// process for both, as each costs a process start (Git 2.36).
     batch: Option<Batch>,
-    /// A `git cat-file --batch-check`, started when first asked: what a
-    /// name resolves to now, or whether an object is here, without reading
-    /// its body.
-    check: Option<Batch>,
     commits: HashMap<String, Commit>,
     trees: HashMap<String, Vec<Entry>>,
     /// Blobs made here, readable before they are written.
@@ -334,7 +334,7 @@ fn syncs_loose_objects(config: &str) -> bool {
         })
 }
 
-/// A `git cat-file --batch` (or `--batch-check`) answer line for an object
+/// A `git cat-file --batch-command` answer line (to `contents` or `info`) for an object
 /// it found, `<id> <kind> <size>`: `(id, kind, size)`. Anything else is
 /// `None`: `<name> missing` and `<name> ambiguous`, which echo the name as
 /// asked, so one with spaces in it has as many fields as a found object.
@@ -356,7 +356,7 @@ fn parse_found(line: &str) -> Option<(String, String, usize)> {
     Some((id.to_owned(), kind.to_owned(), size.parse().ok()?))
 }
 
-/// A `git cat-file` with `mode` (`--batch`, `--batch-check`) in `repo`.
+/// A `git cat-file` with `mode` (`--batch-command`) in `repo`.
 fn start_batch(repo: &Utf8Path, mode: &str) -> Result<Batch> {
     let mut child = crate::git::command()
         .arg("-C")
@@ -415,7 +415,6 @@ impl Objects {
             repo: repo.to_path_buf(),
             objects_dir,
             batch: None,
-            check: None,
             commits: HashMap::new(),
             trees: HashMap::new(),
             blobs: HashMap::new(),
@@ -440,16 +439,19 @@ impl Objects {
 
     /// An object's type and body, or `None` when the repository lacks it.
     fn read_raw(&mut self, id: &str) -> Result<Option<(String, Vec<u8>)>> {
+        if id.contains('\n') {
+            return Ok(None);
+        }
         if self.batch.is_none() {
-            self.batch = Some(start_batch(&self.repo, "--batch")?);
+            self.batch = Some(start_batch(&self.repo, "--batch-command")?);
         }
         let (_, stdin, stdout) = self.batch.as_mut().expect("started above");
         let io = |source| NewgitError::SourceCommand {
-            command: "git cat-file --batch".to_owned(),
+            command: "git cat-file --batch-command".to_owned(),
             stderr: format!("{source}"),
         };
         stdin
-            .write_all(format!("{id}\n").as_bytes())
+            .write_all(format!("contents {id}\n").as_bytes())
             .and_then(|()| stdin.flush())
             .map_err(io)?;
         let mut header = String::new();
@@ -481,16 +483,16 @@ impl Objects {
         if name.contains('\n') {
             return Ok(None);
         }
-        if self.check.is_none() {
-            self.check = Some(start_batch(&self.repo, "--batch-check")?);
+        if self.batch.is_none() {
+            self.batch = Some(start_batch(&self.repo, "--batch-command")?);
         }
-        let (_, stdin, stdout) = self.check.as_mut().expect("started above");
+        let (_, stdin, stdout) = self.batch.as_mut().expect("started above");
         let io = |source| NewgitError::SourceCommand {
-            command: "git cat-file --batch-check".to_owned(),
+            command: "git cat-file --batch-command".to_owned(),
             stderr: format!("{source}"),
         };
         stdin
-            .write_all(format!("{name}\n").as_bytes())
+            .write_all(format!("info {name}\n").as_bytes())
             .and_then(|()| stdin.flush())
             .map_err(io)?;
         let mut line = String::new();
@@ -1260,7 +1262,7 @@ fn dir_id(dir: &Utf8Path) -> Option<(u64, u64)> {
 
 impl Drop for Objects {
     fn drop(&mut self) {
-        for (mut child, stdin, _) in [self.batch.take(), self.check.take()].into_iter().flatten() {
+        if let Some((mut child, stdin, _)) = self.batch.take() {
             drop(stdin);
             let _ = child.wait();
         }

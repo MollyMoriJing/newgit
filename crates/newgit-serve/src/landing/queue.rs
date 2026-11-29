@@ -13,11 +13,17 @@ use crate::error::{ApiResult, HttpError};
 use super::apply::{Applied, Skipped, apply_entries, behind_of, finish, placed_of};
 use super::check::{Seen, check};
 use super::entry::{Asked, Entry, Landed, Landing, Stamp, homes_of, stamps};
-use super::log::{count, head, write_entries};
+use newgit_core::objects::Objects;
+
+use super::log::write_entries;
 use super::{Log, lock};
 
 /// The most landings one batch writes.
 pub(super) const BATCH: usize = 512;
+
+/// How many batches the leader's reader of the log writes before a new one
+/// is opened: the trees it read and made are kept in memory until then.
+pub(super) const WRITER_USES: u32 = 256;
 
 /// How long a landing waits for a root another landing holds before it is
 /// answered 503, by default.
@@ -720,9 +726,10 @@ impl Log {
         }
         queue.waiting = later;
         let tip = queue.tip;
+        let tip_commit = queue.tip_commit.clone();
         drop(queue);
 
-        let processed = self.process(app, tip, &batch);
+        let processed = self.process(app, tip, &tip_commit, &batch);
 
         let mut queue = self.lock();
         queue.tip += processed.written;
@@ -752,7 +759,14 @@ impl Log {
     }
 
     /// Check, write, and put in place one batch.
-    pub(super) fn process(&self, app: &App, tip: Stamp, batch: &[Arc<Slot>]) -> Processed {
+    pub(super) fn process(
+        &self,
+        app: &App,
+        tip: Stamp,
+        tip_commit: &str,
+        batch: &[Arc<Slot>],
+    ) -> Processed {
+        let mut steps = crate::trace::steps("landing.batch");
         let mut outcomes: Vec<Option<ApiResult<Outcome>>> = Vec::new();
         let mut accepted: Vec<(usize, Entry, Vec<Asked>)> = Vec::new();
         {
@@ -787,13 +801,36 @@ impl Log {
             processed.outcomes = outcomes.into_iter().map(answered).collect();
             return processed;
         }
+        steps.mark("check");
         self.fault("before-log-commit");
         let entries: Vec<&Entry> = accepted.iter().map(|(_, entry, _)| entry).collect();
-        if let Err(error) = write_entries(&self.dir, tip, &entries) {
-            // Whether the log moved is what it says, not what fast-import
-            // answered.
-            let moved = count(&self.dir).unwrap_or(tip);
-            if moved == tip {
+        // One reader of the log, kept across batches: only the leader
+        // writes, and it holds the seat.
+        let written = {
+            let mut writer = lock(&self.writer);
+            let objects = match writer.take() {
+                Some((objects, uses)) if uses < WRITER_USES => Some((objects, uses)),
+                _ => Objects::open(&self.dir).ok().map(|objects| (objects, 0)),
+            };
+            match objects {
+                Some((mut objects, uses)) => {
+                    let written =
+                        write_entries(&mut objects, &self.dir, tip, Some(tip_commit), &entries);
+                    if written.is_ok() {
+                        *writer = Some((objects, uses + 1));
+                    }
+                    written
+                }
+                None => Err(HttpError::internal(format!(
+                    "the landing log {} cannot be read",
+                    self.dir
+                ))),
+            }
+        };
+        steps.mark("write_entries");
+        match written {
+            Ok(commit) => processed.tip_commit = Some(commit),
+            Err(error) => {
                 for (index, _, _) in &accepted {
                     outcomes[*index] = Some(Err(HttpError::new(
                         500,
@@ -803,15 +840,7 @@ impl Log {
                 processed.outcomes = outcomes.into_iter().map(answered).collect();
                 return processed;
             }
-            if moved != tip + entries.len() as Stamp {
-                eprintln!(
-                    "newgit serve: the landing log moved from {tip} to {moved} writing {} landings: stopping",
-                    entries.len()
-                );
-                std::process::abort();
-            }
         }
-        processed.tip_commit = head(&self.dir).ok();
         self.batches.fetch_add(1, Ordering::SeqCst);
         self.fault("after-log-commit");
         processed.written = accepted.len() as Stamp;
@@ -835,6 +864,7 @@ impl Log {
             .iter()
             .map(|(_, stamp, entry, _)| (*stamp, entry))
             .collect();
+        steps.mark("sort");
         let puts: Vec<Put> = match apply_entries(app, &together, self, &|_| {}) {
             Ok(Applied {
                 skipped,
@@ -861,6 +891,7 @@ impl Log {
                 self.put_in_place(app, &one_by_one, &|_| {})
             }
         };
+        steps.mark("apply");
         for ((index, stamp, entry, mut landed), put) in here.into_iter().zip(puts) {
             let (answer, mark) = settle(Stuck::new(stamp, entry.clone()), put);
             outcomes[index] = Some(answer.map(|(skipped, pending)| {
