@@ -36,8 +36,19 @@
 //! not get to (it exited early) is the next one's to do: `--auto` decides
 //! from what is in the repo, not from what the last command did.
 
+//!
+//! A short-lived command also [`reads::answer_reads`]: what it asks Git
+//! about objects and refs goes to one long-lived `git cat-file` per
+//! repository, and a read it repeats with nothing written in between gets
+//! the answer Git gave the first time (see [`reads`]). That is why every
+//! Git comes from here as a [`GitCommand`]: each one that is not a read is
+//! counted as a write, and a write is what makes an earlier answer old.
+
+pub mod reads;
+
 use std::collections::BTreeSet;
-use std::process::Command;
+use std::ffi::OsStr;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,13 +59,203 @@ static DEFERRING: AtomicBool = AtomicBool::new(false);
 static DEFERRED: Mutex<BTreeSet<Vec<String>>> = Mutex::new(BTreeSet::new());
 
 /// `git`, with its messages in the C locale.
-pub fn command() -> Command {
+pub fn command() -> GitCommand {
     let mut command = Command::new("git");
     command.env("LC_ALL", "C").env_remove("LANGUAGE");
     if DEFERRING.load(Ordering::Relaxed) {
         command.args(["-c", "maintenance.auto=false"]);
     }
-    command
+    GitCommand {
+        command,
+        plain: true,
+        streams: false,
+    }
+}
+
+thread_local! {
+    static STARTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn started() {
+    STARTED.with(|count| count.set(count.get() + 1));
+}
+
+/// How many Git processes this thread has started through [`command`]:
+/// what a read [`reads`] answered did not start one.
+pub fn started_here() -> u64 {
+    STARTED.with(std::cell::Cell::get)
+}
+
+/// A Git about to start: [`Command`]'s builder, with every way of starting
+/// it going through [`reads`], which answers what it can and counts the
+/// rest as writes.
+#[derive(Debug)]
+pub struct GitCommand {
+    command: Command,
+    /// No environment or working directory of its own: a read run like
+    /// this one asks what the same read asked before asked.
+    plain: bool,
+    /// Its stdout or stderr set to go somewhere: what Git prints goes there,
+    /// so it is run, not answered.
+    streams: bool,
+}
+
+impl GitCommand {
+    pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self {
+        self.command.arg(arg);
+        self
+    }
+
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.command.args(args);
+        self
+    }
+
+    pub fn env<K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, key: K, value: V) -> &mut Self {
+        self.plain = false;
+        self.command.env(key, value);
+        self
+    }
+
+    pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        for (key, value) in vars {
+            self.env(key, value);
+        }
+        self
+    }
+
+    pub fn env_remove<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Self {
+        self.plain = false;
+        self.command.env_remove(key);
+        self
+    }
+
+    pub fn current_dir<P: AsRef<std::path::Path>>(&mut self, dir: P) -> &mut Self {
+        self.plain = false;
+        self.command.current_dir(dir);
+        self
+    }
+
+    pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.command.stdin(cfg);
+        self
+    }
+
+    pub fn stdout<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.streams = true;
+        self.command.stdout(cfg);
+        self
+    }
+
+    pub fn stderr<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.streams = true;
+        self.command.stderr(cfg);
+        self
+    }
+
+    /// The arguments after `git`, as given.
+    pub fn arguments(&self) -> Vec<String> {
+        self.command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Run it to the end, as [`Command::output`]; a read [`reads`] can
+    /// answer is answered without starting Git.
+    pub fn output(&mut self) -> std::io::Result<Output> {
+        if let Some(answer) = self.answered() {
+            return answer;
+        }
+        let _writing = reads::Writing::begin(&self.arguments());
+        started();
+        self.command.output()
+    }
+
+    /// What [`Self::output`] would answer without starting Git, if it would
+    /// (or what Git said, for a read [`reads`] runs to keep the answer).
+    fn answered(&mut self) -> Option<std::io::Result<Output>> {
+        if !self.plain || self.streams {
+            return None;
+        }
+        let arguments = self.arguments();
+        let command = &mut self.command;
+        reads::answer(&arguments, &mut || {
+            started();
+            command.output()
+        })
+    }
+
+    /// Run it to the end with its output where the caller set it, as
+    /// [`Command::status`].
+    pub fn status(&mut self) -> std::io::Result<ExitStatus> {
+        let _writing = reads::Writing::begin(&self.arguments());
+        started();
+        self.command.status()
+    }
+
+    /// Start it, as [`Command::spawn`]. A write counts as under way until
+    /// the child is waited for or dropped.
+    pub fn spawn(&mut self) -> std::io::Result<GitChild> {
+        let writing = reads::Writing::begin(&self.arguments());
+        started();
+        let child = self.command.spawn()?;
+        Ok(GitChild {
+            child,
+            _writing: writing,
+        })
+    }
+
+    /// The plain [`Command`], for a caller that runs it some other way
+    /// (`newgit serve`'s async Git). Nothing it then does is seen here, so
+    /// from now on this process keeps no answers ([`reads::stop`]).
+    pub fn into_std(self) -> Command {
+        reads::stop();
+        self.command
+    }
+}
+
+/// A Git started with [`GitCommand::spawn`]: a [`Child`] (its pipes, its
+/// id, `kill`, `try_wait` all as usual), whose write, if it is one, ends
+/// when it is waited for or dropped.
+#[derive(Debug)]
+pub struct GitChild {
+    child: Child,
+    _writing: Option<reads::Writing>,
+}
+
+impl GitChild {
+    pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        let status = self.child.wait();
+        self._writing = None;
+        status
+    }
+
+    pub fn wait_with_output(self) -> std::io::Result<Output> {
+        self.child.wait_with_output()
+    }
+}
+
+impl std::ops::Deref for GitChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for GitChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
 }
 
 /// From now on in this process, Git's auto-maintenance waits for
@@ -164,6 +365,9 @@ pub fn deferred_maintenance() -> Vec<Vec<String>> {
 /// foreground, so this does too. A repo gone since (a scratch repo,
 /// removed) is passed over.
 pub fn run_deferred_maintenance() {
+    // Each long-lived `cat-file` goes first: maintenance may repack what
+    // they hold open.
+    reads::finish();
     for run in deferred_maintenance() {
         let status = |args: &[String]| {
             raw()

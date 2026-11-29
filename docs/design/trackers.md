@@ -850,6 +850,58 @@ landed in `trackers.git` and came back into the project after the developer
 deleted it; and a `fetch.prune = true` in someone's Git config would have
 deleted the project repo's tracker refs that the store lacks.
 
+**A command asks Git each question once (decided).** A push, a merge or a
+`spawn --from-checkpoint` asked Git a hundred small things one process at a
+time, and on macOS the process start is most of what each costs. Every Git
+newgit starts comes from `git::command()`, and in a short-lived command
+(`newgit_core::git::reads`):
+
+- What a name resolves to (`rev-parse --verify`, `cat-file -e/-t`) and every
+  object compose and split read go to one long-lived `git cat-file
+  --batch-command` per repository. It resolves each name when asked against
+  the refs and loose objects on disk then, as a new Git would. What it
+  reads once at its start it never reads again: config, the index,
+  `objects/info/alternates`, and the packs it has open (still readable
+  after a `gc` deletes them). So names that read the index (`:path`) or
+  config (`@{upstream}`) are left to a new Git, and the `cat-file` is
+  started again after anything that can delete objects (`gc`, `prune`,
+  `repack`, a Git that runs hooks, a resource's hook) and after newgit
+  writes a repository's alternates itself.
+- An object read from a repository is kept for the rest of the command: an
+  id names its bytes. It is dropped when something that can delete objects
+  runs (`gc`, `prune`, `repack`, `maintenance`, a Git newgit cannot name, or
+  a resource's hook), or when the repository at that path is another
+  directory. Objects made but not yet written are never in it.
+- A merge base of two commit ids is asked once, and answers `--is-ancestor`
+  both ways round: a commit's parents are part of its id. Only when both
+  ids are commits the repository has now (Git peels a tag's id; a `gc` may
+  have deleted one), and not in a shallow repository, whose cut a fetch
+  moves.
+- A listing or a config read (`for-each-ref`, `config --get`, `rev-list`,
+  `notes list`) repeated with nothing written in between gets the answer Git
+  gave. Every Git that is not on the list of reads is a write, from when it
+  starts until it ends, in every repository (a push to a local path writes
+  another repository, and a hook can run anything); so is a resource's hook
+  or ready check, and every loose object newgit writes itself. No answer is
+  kept while a write is under way. Taking a lock another process also takes
+  (an instance's, the store's, a repository's fetch lock) makes every kept
+  answer old too: what that process wrote under it is read after.
+
+What another process does meanwhile is seen as before, except by a read this
+command already made and repeats with nothing written and no lock taken in
+between, which cannot tell that from the other process coming a moment
+later. Once a command starts a process it leaves running (a resource's
+server, on `spawn` or `undo`), it answers nothing this way for the rest of
+its run: that process can run any Git at any time. `newgit serve`, the
+commands that run for long, and the `endpoint-*` steps serve runs in shared
+stores answer nothing this way at all.
+
+Considered and refused: one ref snapshot per repository, answering every
+`for-each-ref` from it. A write lands between most reads of one repository
+(the snapshot would be read again after each), and a full listing of the
+project's 2,000 refs costs what four narrow ones do. Parsing `packed-refs`
+or objects by hand is Git's object model reimplemented.
+
 **Unbound trackers are out of the working tree, not the history (decided).**
 A tracker the instance does not bind is hidden by Git's sparse checkout:
 `tracker use` widens it, `tracker drop` narrows it, and history never changes

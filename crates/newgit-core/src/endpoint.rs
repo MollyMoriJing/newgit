@@ -214,6 +214,7 @@ impl Stores {
         let lock = std::fs::File::create(&path).map_err(|source| NewgitError::io(&path, source))?;
         lock.lock()
             .map_err(|source| NewgitError::io(&path, source))?;
+        crate::git::reads::lock_taken();
         let git_dir = format!("--git-dir={}", self.snapshots);
         let mut refused: BTreeMap<&String, (&Source, Vec<String>)> = BTreeMap::new();
         for (tracker, commits) in wanted {

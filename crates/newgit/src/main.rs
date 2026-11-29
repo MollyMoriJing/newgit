@@ -847,8 +847,25 @@ fn main() -> Result<()> {
         cli.command,
         Command::Serve(_) | Command::Run(_) | Command::Start { .. } | Command::Stop { .. }
     );
+    // And its reads: one `cat-file` per repository, and a read repeated
+    // with nothing written since answered as before
+    // (`newgit_core::git::reads`). Not for what runs for long either: what
+    // it reads must be read then. Nor for the `endpoint-*` steps, which
+    // `newgit serve` runs in stores other requests write at the same time.
+    let answers = defers
+        && !matches!(
+            cli.command,
+            Command::EndpointCompose
+                | Command::EndpointAncestry
+                | Command::EndpointIndex
+                | Command::EndpointCopy
+                | Command::EndpointPull
+        );
     if defers {
         newgit_core::git::defer_auto_maintenance();
+    }
+    if answers {
+        newgit_core::git::reads::answer_reads();
     }
     let result = dispatch(cli.command);
     if defers {

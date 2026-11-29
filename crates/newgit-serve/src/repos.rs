@@ -134,7 +134,7 @@ pub const DURABLE_FSYNC: &str = "committed,reference";
 /// Git run against the repository at `dir`, syncing what it writes
 /// ([`DURABLE_FSYNC`]) whatever the repository's own config says.
 pub fn git_command(dir: &Utf8Path) -> Command {
-    let mut command = newgit_core::git::command();
+    let mut command = newgit_core::git::command().into_std();
     command
         .args(["-c", &format!("core.fsync={DURABLE_FSYNC}")])
         .args(["-c", "core.fsyncMethod=fsync"])

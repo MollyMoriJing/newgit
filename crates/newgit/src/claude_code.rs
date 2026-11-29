@@ -262,6 +262,8 @@ fn worktree_create() -> Result<()> {
         from = worktree_base(&store, &root, context.current_branch.as_deref())?;
         args.extend(["--from", from.as_str()]);
     }
+    // Another newgit writes what this one would read after it.
+    let _foreign = newgit_core::git::reads::foreign();
     let output = newgit(&root, &args)?
         .stderr(Stdio::inherit())
         .output()
@@ -377,6 +379,7 @@ fn worktree_remove() -> Result<()> {
     };
     let root = context.store.paths().project_root.clone();
     // Its output is for the debug log, never Claude Code's stdout.
+    let _foreign = newgit_core::git::reads::foreign();
     let status = newgit(&root, &["remove", &name])?
         .stdout(Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?))
         .status()
