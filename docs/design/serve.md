@@ -246,7 +246,12 @@ Resolved loudly; each is reversible.
      (`user:a` to `user:b`, a private instance's to the members') writes
      them into neither: they go straight into the new store once the
      landing is written down. A commit copied into its store before is
-     named there by no ref until the landing moves a branch to it. Its
+     named there by no ref until the landing moves a branch to it, but for
+     a widening: there the landing copies the tracker's refs on to the
+     wider store and what they reach, and nothing else, so the commit is
+     named at its landing ref in the old store, before the landing is
+     written down, and is carried on with them (by a replay after a crash
+     too). Its
      history is kept by three things, not by the merger's landing ref (a
      lost attempt drops the refs of what it made, and a narrowing places
      into a store the landing does not borrow from): the store is

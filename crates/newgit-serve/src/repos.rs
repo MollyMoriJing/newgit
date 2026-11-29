@@ -1200,9 +1200,13 @@ impl Repo {
     /// is not yet (it is checked to be for its own audience). One already in
     /// the store, or never sent, is left alone.
     pub fn take_landing(&self, login: &str, commit: &str, borrow: &Repo) -> ApiResult<()> {
-        if let Some((landing, reference)) =
-            self.place(&mut crate::readers::Readers::new(), login, commit, borrow)?
-        {
+        if let Some((landing, reference)) = self.place(
+            &mut crate::readers::Readers::new(),
+            login,
+            commit,
+            borrow,
+            false,
+        )? {
             git(&landing, &["update-ref", "-d", &reference])?;
         }
         Ok(())
@@ -1223,20 +1227,36 @@ impl Repo {
     /// copies again whatever the store lacks by then. A copy too large
     /// for that ([`newgit_core::objects::COPY_LIMIT`]) is Git's fetch, at
     /// the store's landing ref, which the landing deletes.
+    ///
+    /// `carried`: the landing moves this tracker on to a wider store
+    /// (a widening), which copies the tracker's refs there and what they
+    /// reach (`Repo::copy_to`), and nothing else. So the commit is named at
+    /// its landing ref in this store too, whether it was copied or the store
+    /// had it, before the landing is written down: the move, and its replay
+    /// after a crash, carries it on with the rest, and the new store never
+    /// has a branch naming a commit it lacks.
     pub fn place(
         &self,
         readers: &mut crate::readers::Readers,
         login: &str,
         commit: &str,
         borrow: &Repo,
+        carried: bool,
     ) -> ApiResult<Option<(Utf8PathBuf, String)>> {
         let landing = self.landing_dir(login)?;
         let reference = format!("refs/newgit/landing/{commit}");
         let store = self.dir();
+        let name = |store: &Utf8Path| -> ApiResult<()> {
+            if carried {
+                checked(store, &["update-ref", &self.full(&reference), commit])?;
+            }
+            Ok(())
+        };
         // Asked of the store first, whose reader a merge has open: one it
         // has needs nothing copied, and its landing ref (if it has one) is
         // the caller's to drop.
         if readers.has_commit(&store, commit) {
+            name(&store)?;
             return Ok(store_exists(&landing).then_some((landing, reference)));
         }
         if readers.head(&landing, &reference).is_none() {
@@ -1255,7 +1275,9 @@ impl Repo {
                 into.set_durable(true);
                 into.copy_reachable(from, commit)?
             };
-            if copied.is_none() {
+            if copied.is_some() {
+                name(&store)?;
+            } else {
                 let refspec = format!("+{reference}:{}", self.full(&reference));
                 let output = git(
                     &store,

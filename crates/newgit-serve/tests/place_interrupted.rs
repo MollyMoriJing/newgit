@@ -56,12 +56,12 @@ fn a_placement_after_one_stopped_part_way_leaves_the_store_whole() {
         assert!(renames < made);
 
         objects::stop_writes_after(Some(renames));
-        let stopped = root.place(&mut Readers::new(), "ana", &tip, &root);
+        let stopped = root.place(&mut Readers::new(), "ana", &tip, &root, false);
         objects::stop_writes_after(None);
         assert!(stopped.is_err(), "stopped after {renames}");
 
         let placed = root
-            .place(&mut Readers::new(), "ana", &tip, &root)
+            .place(&mut Readers::new(), "ana", &tip, &root, false)
             .expect("placed");
         assert!(placed.is_some(), "the commit waited in the landing");
         // What a landing then does: name the commit in the store.
