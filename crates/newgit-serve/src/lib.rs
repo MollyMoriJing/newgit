@@ -23,6 +23,7 @@ pub mod rooted;
 pub mod server_merge;
 pub mod status;
 pub mod tokens;
+pub mod trace;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -361,6 +362,7 @@ pub fn serve_on(listener: std::net::TcpListener, config: Config) -> anyhow::Resu
 
 async fn dispatch(State(app): State<Arc<App>>, request: Request<Body>) -> Response<Body> {
     let path = request.uri().path().to_owned();
+    let _steps = trace::steps(&format!("{} {path}", request.method()));
     if path.starts_with("/_git/") {
         return git_http::repo(app, request).await;
     }

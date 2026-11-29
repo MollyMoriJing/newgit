@@ -7,8 +7,8 @@
 //! first, then each project's home in turn.
 //!
 //! - **The landing log** (`<data>/landing.git`) is collected holding the
-//!   leader's seat ([`crate::landing::Log::collect`]), so no batch's
-//!   `fast-import` runs meanwhile, and nothing in it is ever dropped: its
+//!   leader's seat ([`crate::landing::Log::collect`]), so no batch is
+//!   written meanwhile, and nothing in it is ever dropped: its
 //!   entries are what "state at stamp T" reads.
 //! - **A home**: first every merge's landing
 //!   (`landing/<login>/<namespace>.git`) with no ref left in it and not

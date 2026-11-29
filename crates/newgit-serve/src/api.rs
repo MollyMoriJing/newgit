@@ -1054,7 +1054,7 @@ fn project_route(
     if let ("POST", ["objects", tracker, commit]) = (method, segments.as_slice()) {
         return crate::merge::receive_objects(
             &project,
-            &db,
+            db,
             caller,
             tracker,
             commit,
@@ -2291,7 +2291,7 @@ pub(crate) fn make_tag(
             ),
         );
     }
-    let list = crate::merge::index_of(project, root, None)?;
+    let list = crate::merge::index_of(project, &mut crate::readers::Readers::new(), root, None)?;
     db::create_tag(db, key, name, &list, annotation, by)?;
     tagged(project, &list);
     Ok((db::tag(db, key, name)?.unwrap_or(Value::Null), true))

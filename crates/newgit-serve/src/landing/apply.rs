@@ -95,6 +95,7 @@ pub(super) fn apply_entries(
         return Ok(Applied::default());
     }
     let data = &app.config.data;
+    let mut steps = crate::trace::steps("landing.apply");
     // Which changes act: the project there is the one each was written for,
     // as the entries before it leave it.
     let mut acting: Vec<BTreeSet<String>> = Vec::new();
@@ -170,9 +171,11 @@ pub(super) fn apply_entries(
         }
     }
     // 2. Refs, then rows, under the db lock.
+    steps.mark("copies");
     let mut skipped = Vec::new();
     {
         let mut db = app.db.lock();
+        steps.mark("db_lock");
         // Store, then full ref name: its first old value, its last new one,
         // and every landing's move of it.
         let mut refs: BTreeMap<Utf8PathBuf, BTreeMap<String, Chain>> = BTreeMap::new();
@@ -243,6 +246,7 @@ pub(super) fn apply_entries(
                 prepared.push(repos::Prepared::new(dir, &lines)?);
             }
         }
+        steps.mark("refs_prepare");
         // Every store's transaction prepared: now committed, one by one.
         let several = prepared.len() > 1;
         for (index, transaction) in prepared.into_iter().enumerate() {
@@ -251,6 +255,7 @@ pub(super) fn apply_entries(
                 log.fault("between-store-commits");
             }
         }
+        steps.mark("refs_commit");
         log.fault("before-rows");
         db.execute_batch("PRAGMA synchronous = FULL")?;
         let written = write_rows(&mut db, entries, &acting);
@@ -258,6 +263,7 @@ pub(super) fn apply_entries(
             eprintln!("newgit serve: setting SQLite back to synchronous=NORMAL: {error}");
         }
         written?;
+        steps.mark("rows");
         app.trackers_moved();
     }
     // 3. What moved, removed where it was: the entries are in place, so

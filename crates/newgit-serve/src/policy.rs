@@ -503,7 +503,7 @@ pub struct Reader<'a> {
     /// what a landing's definitions will be before it lands.
     pub at: &'a BTreeMap<String, (Utf8PathBuf, String)>,
     read: std::cell::RefCell<BTreeMap<(String, String, String), Option<String>>>,
-    batches: std::cell::RefCell<BTreeMap<Utf8PathBuf, newgit_core::objects::Objects>>,
+    batches: std::cell::RefCell<&'a mut crate::readers::Readers>,
 }
 
 impl<'a> Reader<'a> {
@@ -511,13 +511,14 @@ impl<'a> Reader<'a> {
         data: &'a Utf8Path,
         db: &'a Connection,
         at: &'a BTreeMap<String, (Utf8PathBuf, String)>,
+        readers: &'a mut crate::readers::Readers,
     ) -> Self {
         Self {
             data,
             db,
             at,
             read: std::cell::RefCell::default(),
-            batches: std::cell::RefCell::default(),
+            batches: std::cell::RefCell::new(readers),
         }
     }
 
@@ -538,13 +539,9 @@ impl<'a> Reader<'a> {
         };
         let found = {
             let mut batches = self.batches.borrow_mut();
-            let batch = match batches.entry(dir.clone()) {
-                std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
-                std::collections::btree_map::Entry::Vacant(empty) => {
-                    empty.insert(newgit_core::objects::Objects::open(&dir).ok()?)
-                }
-            };
-            batch
+            batches
+                .at(&dir)
+                .ok()?
                 .blob(&format!("{rev}:{path}"))
                 .ok()
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -563,19 +560,22 @@ pub fn load_definitions<'n>(
     project: &ProjectId,
     names: impl IntoIterator<Item = &'n str>,
 ) -> BTreeMap<String, Facts> {
-    load_definitions_at(data, db, project, names, &BTreeMap::new())
+    let mut readers = crate::readers::Readers::new();
+    load_definitions_at(data, db, project, names, &BTreeMap::new(), &mut readers)
 }
 
 /// [`load_definitions`], with each tracker in `at` read at its commit, from
-/// its repository, instead of at its `main`.
+/// its repository, instead of at its `main`, through `readers` (a merge's
+/// own, so nothing is started for a repository it reads already).
 pub fn load_definitions_at<'n>(
     data: &Utf8Path,
     db: &Connection,
     project: &ProjectId,
     names: impl IntoIterator<Item = &'n str>,
     at: &BTreeMap<String, (Utf8PathBuf, String)>,
+    readers: &mut crate::readers::Readers,
 ) -> BTreeMap<String, Facts> {
-    let reader = Reader::new(data, db, at);
+    let reader = Reader::new(data, db, at, readers);
     let mut all: BTreeSet<String> = ["root".to_owned(), "access".to_owned()].into();
     all.extend(names.into_iter().map(str::to_owned));
     let mut facts = read_definitions(&reader, project, &all);

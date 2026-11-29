@@ -55,6 +55,13 @@ trying changes locally, `--dev-login-secret` (or
 invited, through `POST /v1/dev/login` with `x-dev-login: <secret>`.
 `crates/newgit/tests/serve.rs` runs the whole loop that way.
 
+`NEWGIT_TRACE=1` makes the server say what each request spent its time
+on, one JSON line on stderr per step (`{"trace": "merge.finish.barrier",
+"ms": 0.3, ...}`): each API and Git request's total, a merge's `begin`,
+`finish`, and each attempt's steps, the landing batch's check, write, and
+putting in place, and a mirror pull's steps (`crates/newgit-serve/src/trace.rs`).
+As the client's `NEWGIT_TRACE` does for its calls to the remote.
+
 `GET /v1/serve/status`, for an `--admin` login's token only, says what
 fails in the background rather than in a request: the landing log's tip
 and applied mark, every stuck landing and why, and every project whose
@@ -238,9 +245,17 @@ Resolved loudly; each is reversible.
      when it narrows. A move between audiences not ordered by inclusion
      (`user:a` to `user:b`, a private instance's to the members') writes
      them into neither: they go straight into the new store once the
-     landing is written down. Nothing moves before that point, so a landing
-     refused or never written down has made nothing more readable, and one
-     written down is put in place whole (decision 8). Every store a landing
+     landing is written down. A commit copied into its store before is
+     named there by no ref until the landing moves a branch to it: the
+     store is collected only holding the home's root, which the merge
+     holds from placing its commits until it has landed, and the merger's
+     own landing ref, dropped only once the landing is in (after the
+     answer), keeps what the commit reaches otherwise (decision 12). Only
+     a copy too large to make in process is Git's fetch, at a landing ref
+     in the store, which the landing deletes. Nothing moves before that
+     point, so a landing refused or never written down has made nothing
+     more readable, and one written down is put in place whole (decision
+     8). Every store a landing
      moves a tracker to is checked to be made for its audience first, so
      one in the way refuses the landing.
    - **What a tracker held before its audience narrowed stays where it
@@ -287,8 +302,14 @@ Resolved loudly; each is reversible.
    - **One hidden Git repository per server**, `<data>/landing.git`: this
      server is one shard. Each landing (a project made or deleted, a
      merge's finish, a branch made, a tracker made or moved between stores)
-     is one commit, written with `git fast-import`, objects and refs
-     fsynced; its stamp is its place in that history (1 for the first). The
+     is one commit; its stamp is its place in that history (1 for the
+     first). It is written in process: its objects as loose objects, each
+     written out and one flush of the device before any is in place, then
+     the log's `main` moved to the batch's last commit by one
+     compare-and-swap (`git update-ref`, synced), which is the commit
+     point. It is not written with `git fast-import`: for a few objects,
+     that unpacks them with a flush of the device each (eight or so a
+     landing, about 35 ms on a Mac). The
      commit's tree is the whole state, every branch's list as gitlinks
      under `<owner>/<project>/branches/<branch>/`, every tracker's store
      under `<owner>/<project>/stores/`, and the project's incarnation at
@@ -334,7 +355,8 @@ Resolved loudly; each is reversible.
    - **Group commit.** The first landing to arrive leads: it takes
      everything waiting, checks each in order against what is there and
      what the batch lands before it (lists, stores, projects, and refs),
-     writes them with one `fast-import` (each its own commit), and puts
+     writes them with one move of the log's `main` (each its own commit),
+     and puts
      them in place together, while the next ones queue behind it. When a
      batch cannot be put in place together, its landings are put in place
      one by one, so only the one at fault (and any after it on the same
@@ -890,7 +912,7 @@ Resolved loudly; each is reversible.
     older stores at start), since a push's `gc --auto` knows nothing of
     what merges' landings borrow. A pass:
     - **The landing log first**, holding the leader's seat
-      (`Log::collect`): no batch's `fast-import` runs while it does, and a
+      (`Log::collect`): no batch is written while it does, and a
       landing that arrives waits and lands after it. `git repack -d
       --geometric=2` rolls up the loose objects and packs the batches
       wrote (every object of what it rolls up is kept, reachable or not)
@@ -1183,7 +1205,9 @@ Resolved loudly; each is reversible.
   landing up to the applied mark is), a project state that shows a landing
   voided after it (410), and answers nothing for a stamp from a deleted
   project of the same name.
-- **What survives power loss.** The log's objects and refs, every store's
+- **What survives power loss.** The log's objects (written in process,
+  each written out and one flush of the device before any is in place)
+  and its `main`, every store's
   objects and refs (`core.fsync=committed,reference` and
   `core.fsyncMethod=fsync` on the log and on every store, written into a
   store made before this when the server starts, so a push, which runs

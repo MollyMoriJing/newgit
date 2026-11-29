@@ -1210,9 +1210,17 @@ impl Repo {
 
     /// [`Self::take_landing`], reading through `readers`, but leaving the
     /// landing's own ref for the caller to drop (once it holds nothing):
-    /// `(landing, ref)`, when the commit waited there. What the store lacks
-    /// is copied in process, synced before its ref is set; a copy too large
-    /// for that ([`newgit_core::objects::COPY_LIMIT`]) is Git's fetch.
+    /// `(landing, ref)`, when the commit waited there or the store has it
+    /// already (dropping a ref that is not there does nothing). What the
+    /// store lacks
+    /// is copied in process, synced before this answers, and named by no
+    /// ref of the store's: the landing that moves a branch to the commit
+    /// names it, and until then nothing collects the store under it (the
+    /// collection holds the home's root, as a merge does from placing to
+    /// landing) and the landing ref left in the merger's landing keeps it
+    /// otherwise (`gc.recentObjectsHook`). A copy too large for that
+    /// ([`newgit_core::objects::COPY_LIMIT`]) is Git's fetch, at the
+    /// store's landing ref, which the landing deletes.
     pub fn place(
         &self,
         readers: &mut crate::readers::Readers,
@@ -1222,11 +1230,17 @@ impl Repo {
     ) -> ApiResult<Option<(Utf8PathBuf, String)>> {
         let landing = self.landing_dir(login)?;
         let reference = format!("refs/newgit/landing/{commit}");
+        let store = self.dir();
+        // Asked of the store first, whose reader a merge has open: one it
+        // has needs nothing copied, and its landing ref (if it has one) is
+        // the caller's to drop.
+        if readers.has_commit(&store, commit) {
+            return Ok(store_exists(&landing).then_some((landing, reference)));
+        }
         if readers.head(&landing, &reference).is_none() {
             return Ok(None);
         }
-        let store = self.dir();
-        if !readers.has_commit(&store, commit) {
+        {
             create_store(&store, &self.store)?;
             let alternates = landing.join("objects/info/alternates");
             let before = std::fs::read(&alternates).ok();
@@ -1239,10 +1253,9 @@ impl Repo {
                 into.set_durable(true);
                 into.copy_reachable(from, commit)?
             };
-            let refspec = format!("+{reference}:{}", self.full(&reference));
-            let output = match copied {
-                Some(_) => git(&store, &["update-ref", &self.full(&reference), commit])?,
-                None => git(
+            if copied.is_none() {
+                let refspec = format!("+{reference}:{}", self.full(&reference));
+                let output = git(
                     &store,
                     &[
                         "fetch",
@@ -1252,14 +1265,14 @@ impl Repo {
                         landing.as_str(),
                         &refspec,
                     ],
-                )?,
-            };
-            if !output.status.success() {
-                return Err(HttpError::internal(format!(
-                    "bring {commit} from {landing} into {store} ({}): {}",
-                    self.namespace,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
+                )?;
+                if !output.status.success() {
+                    return Err(HttpError::internal(format!(
+                        "bring {commit} from {landing} into {store} ({}): {}",
+                        self.namespace,
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )));
+                }
             }
         }
         Ok(Some((landing, reference)))

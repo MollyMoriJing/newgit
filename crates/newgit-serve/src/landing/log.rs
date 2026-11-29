@@ -2,12 +2,11 @@
 //! writing a batch, and a branch's state at a stamp.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Write as _;
-use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Condvar, Mutex};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use newgit_core::objects::{EMPTY_TREE, GITLINK_MODE, Objects};
 
 use crate::db::{self, List};
 use crate::error::{ApiResult, HttpError};
@@ -16,6 +15,9 @@ use crate::repos;
 use super::entry::{Change, Entry, FORMAT, Move, Stamp};
 use super::queue::{Queue, ROOT_WAIT};
 use super::{Log, anyhow_of};
+
+/// A file in the log's tree: a project's incarnation, a tracker's store.
+const FILE_MODE: &[u8] = b"100644";
 
 /// Who the log's commits are by.
 pub(super) const COMMITTER: &str = "newgit serve <serve@newgit.invalid>";
@@ -115,75 +117,144 @@ pub(super) fn parse_entry(message: &str) -> ApiResult<(Stamp, Entry)> {
 }
 
 /// Write `entries` into the log at `dir` as one commit each after stamp
-/// `tip`, with one `git fast-import`: the commit point of all of them.
-pub(super) fn write_entries(dir: &Utf8Path, tip: Stamp, entries: &[&Entry]) -> ApiResult<()> {
-    let now = chrono::Utc::now().timestamp();
-    let mut stream = Vec::new();
-    let blob = |stream: &mut Vec<u8>, path: &str, text: &str| {
-        stream.extend_from_slice(
-            format!("M 100644 inline {path}\ndata {}\n{text}\n", text.len()).as_bytes(),
-        );
+/// `tip`, whose commit is `tip_commit` (none before the first): the commit
+/// point of all of them. Each commit's tree is the one before it with the
+/// entry's changes made, written in process through `objects` (one reader
+/// of the log, kept by the caller), every object synced to disk before any
+/// is in place, with one flush of the device for all of them; then `main`
+/// moves from `tip_commit` to the last in one compare-and-swap, synced too
+/// (`core.fsync=reference`). That move is the commit point: before it the
+/// log is as it was, after it every entry is there and durable. The new
+/// tip's commit is answered.
+pub(super) fn write_entries(
+    objects: &mut Objects,
+    dir: &Utf8Path,
+    tip: Stamp,
+    tip_commit: Option<&str>,
+    entries: &[&Entry],
+) -> ApiResult<String> {
+    let made = |error: newgit_core::error::NewgitError| {
+        HttpError::new(500, format!("writing the landing log {dir}: {error}"))
     };
+    let now = chrono::Utc::now().timestamp();
+    let by = format!("{COMMITTER} {now} +0000");
+    let mut parent = tip_commit.filter(|_| tip > 0).map(str::to_owned);
+    let mut tree = match &parent {
+        Some(commit) => objects.commit(commit).map_err(made)?.tree,
+        None => EMPTY_TREE.to_owned(),
+    };
+    let mut empty = false;
     for (offset, entry) in entries.iter().enumerate() {
         let stamp = tip + 1 + offset as Stamp;
         let body = serde_json::to_string(entry)
             .map_err(|error| HttpError::internal(format!("an entry as JSON: {error}")))?;
         let message = format!("landing {stamp}\n\n{body}\n");
-        stream.extend_from_slice(b"commit refs/heads/main\n");
-        stream.extend_from_slice(format!("committer {COMMITTER} {now} +0000\n").as_bytes());
-        stream.extend_from_slice(format!("data {}\n{message}\n", message.len()).as_bytes());
-        if offset == 0 && tip > 0 {
-            stream.extend_from_slice(b"from refs/heads/main^0\n");
-        }
+        let set = |objects: &mut Objects, tree: &str, path: String, entry: Option<(&[u8], String)>| {
+            objects
+                .set_path(tree, path, entry.map(|(mode, id)| (mode.to_vec(), id)))
+                .map_err(made)
+        };
         for (home, change) in &entry.homes {
             if change.removed {
-                stream.extend_from_slice(format!("D {home}\n").as_bytes());
+                tree = set(objects, &tree, home.clone(), None)?;
                 continue;
             }
             if change.whole || change.made.is_some() {
-                stream.extend_from_slice(format!("D {home}\n").as_bytes());
+                tree = set(objects, &tree, home.clone(), None)?;
             }
-            blob(
-                &mut stream,
-                &format!("{home}/incarnation"),
-                &change.incarnation,
-            );
+            let blob = objects.make_blob(change.incarnation.as_bytes());
+            tree = set(objects, &tree, format!("{home}/incarnation"), Some((FILE_MODE, blob)))?;
             for (branch, list) in &change.branches {
-                stream.extend_from_slice(format!("D {home}/branches/{branch}\n").as_bytes());
+                tree = set(objects, &tree, format!("{home}/branches/{branch}"), None)?;
                 for (tracker, commit) in list {
-                    stream.extend_from_slice(
-                        format!("M 160000 {commit} {home}/branches/{branch}/{tracker}\n")
-                            .as_bytes(),
-                    );
+                    tree = set(
+                        objects,
+                        &tree,
+                        format!("{home}/branches/{branch}/{tracker}"),
+                        Some((GITLINK_MODE, commit.clone())),
+                    )?;
                 }
             }
             for (tracker, step) in &change.stores {
-                blob(&mut stream, &format!("{home}/stores/{tracker}"), &step.to);
+                let blob = objects.make_blob(step.to.as_bytes());
+                tree = set(objects, &tree, format!("{home}/stores/{tracker}"), Some((FILE_MODE, blob)))?;
             }
         }
-        stream.push(b'\n');
-    }
-    stream.extend_from_slice(b"done\n");
-    let mut child = repos::git_command(dir)
-        .args(["fast-import", "--quiet", "--done"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&stream)?;
-    }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(HttpError::new(
-            500,
-            format!(
-                "git fast-import into {dir}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+        empty |= tree == EMPTY_TREE;
+        let parents: Vec<String> = parent.iter().cloned().collect();
+        parent = Some(objects.make_commit(
+            &tree,
+            &parents,
+            by.as_bytes(),
+            by.as_bytes(),
+            b"",
+            message.as_bytes(),
         ));
     }
-    Ok(())
+    let Some(new) = parent.filter(|_| !entries.is_empty()) else {
+        return Err(HttpError::internal("a batch of no landings written down"));
+    };
+    objects.set_durable(true);
+    objects.flush().map_err(made)?;
+    // Git answers for the empty tree without having it, so a flush never
+    // writes it; a commit of the log that names it (a log of no projects)
+    // needs it on disk.
+    if empty {
+        let output = repos::git_timed(
+            dir,
+            &["hash-object", "-w", "-t", "tree", "--stdin"],
+            Some(b""),
+            crate::server_merge::GIT_LIMIT,
+        )?;
+        if !output.status.success() {
+            return Err(HttpError::new(
+                500,
+                format!(
+                    "writing the empty tree into the landing log {dir}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+    }
+    let zero = "0000000000000000000000000000000000000000";
+    let old = tip_commit.filter(|_| tip > 0).unwrap_or(zero);
+    let output = repos::git(dir, &["update-ref", "refs/heads/main", &new, old])?;
+    if output.status.success() {
+        return Ok(new);
+    }
+    let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    // Whether the log moved is what it says, not what `update-ref`
+    // answered: one compare-and-swap, so it is at the old tip or the new.
+    match head(dir).ok() {
+        Some(now) if now == new => {
+            eprintln!("newgit serve: the landing log {dir} moved to {new}, though: {why}");
+            Ok(new)
+        }
+        now if now.as_deref() == tip_commit.filter(|_| tip > 0) => Err(HttpError::new(
+            500,
+            format!("moving the landing log {dir} to {new}: {why}"),
+        )),
+        now => {
+            eprintln!(
+                "newgit serve: the landing log {dir} is at {}, neither {} nor {new}, after writing landings: stopping",
+                now.as_deref().unwrap_or("nothing"),
+                tip_commit.unwrap_or("nothing")
+            );
+            std::process::abort();
+        }
+    }
+}
+
+/// Write `entries` after stamp `tip` with a reader of its own: for the
+/// log's first entry and a void, which are not the leader's batches.
+pub(super) fn write_entries_once(
+    dir: &Utf8Path,
+    tip: Stamp,
+    tip_commit: Option<&str>,
+    entries: &[&Entry],
+) -> ApiResult<String> {
+    let mut objects = Objects::open(dir)?;
+    write_entries(&mut objects, dir, tip, tip_commit, entries)
 }
 
 impl Log {
@@ -232,7 +303,7 @@ impl Log {
                     },
                 );
             }
-            write_entries(&making, 0, &[&entry]).map_err(anyhow_of)?;
+            write_entries_once(&making, 0, None, &[&entry]).map_err(anyhow_of)?;
             std::fs::rename(&making, &dir)?;
             db::set_applied(&connection, 1).map_err(anyhow_of)?;
         }
@@ -269,6 +340,7 @@ impl Log {
             }),
             changed: Condvar::new(),
             batches: AtomicU64::new(0),
+            writer: Mutex::new(None),
             root_wait_ms: AtomicU64::new(u64::try_from(ROOT_WAIT.as_millis()).unwrap_or(10_000)),
             faults: std::env::var("NEWGIT_SERVE_FAULT_FILE")
                 .ok()
@@ -390,8 +462,9 @@ impl Log {
         Ok((!list.is_empty()).then_some(list))
     }
 
-    /// Collect the log (#434): roll its packs up (`git repack --geometric=2
-    /// -d`; each batch's `fast-import` writes one) and compact its refs,
+    /// Collect the log (#434): roll its loose objects (each batch writes
+    /// its own) and packs up (`git repack --geometric=2 -d`) and compact
+    /// its refs,
     /// holding the leader's seat, so no batch writes meanwhile: landings
     /// that arrive wait and land as one batch after. Nothing is dropped. A
     /// geometric repack writes every object of the packs it rolls up into
@@ -418,6 +491,9 @@ impl Log {
         let _seat = Seat(self);
         // For the test that lands while the log is collected.
         self.wait_while("hold-log-collect");
+        // Its reader holds packs the repack removes: the next batch opens
+        // another.
+        *super::lock(&self.writer) = None;
         for args in [
             &["repack", "-q", "-d", "--geometric=2"][..],
             &["pack-refs", "--all"][..],

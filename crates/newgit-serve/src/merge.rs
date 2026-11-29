@@ -31,7 +31,7 @@
 //! > the second is merged onto the first. Who must approve is still decided
 //! > by the anchor, exactly as before.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use newgit_core::objects::Objects;
@@ -239,6 +239,39 @@ fn history_touches(
     next: &str,
     approved: &[String],
 ) -> Option<bool> {
+    // What the history between commits says never changes: the answer is
+    // kept by them, so a merge's begin and each attempt to finish it ask
+    // Git once. Only an answer is kept; "cannot say" is asked again.
+    type Key = (String, String, Vec<String>);
+    static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<Key, bool>>> =
+        std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    let key = (base.to_owned(), next.to_owned(), approved.to_vec());
+    if let Some(found) = known
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Some(*found);
+    }
+    let found = history_touches_asked(dir, base, next, approved)?;
+    let mut known = known
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Bounded: a long-running server forgets what it asked long ago.
+    if known.len() >= 4096 {
+        known.clear();
+    }
+    known.insert(key, found);
+    Some(found)
+}
+
+fn history_touches_asked(
+    dir: &camino::Utf8Path,
+    base: &str,
+    next: &str,
+    approved: &[String],
+) -> Option<bool> {
     let mut args = vec![
         "log",
         "-z",
@@ -370,6 +403,7 @@ fn anchor_for(
 /// are what `known` says.
 fn index_from(
     project: &ProjectContext<'_>,
+    readers: &mut Readers,
     root: &str,
     by: Option<&str>,
     known: &List,
@@ -396,7 +430,7 @@ fn index_from(
             Some(by) => repo.view(by)?,
             None => repo.dir(),
         };
-        for (name, pin) in repos::pins_of(&dir, &commit) {
+        for (name, pin) in readers.pins(&dir, &commit) {
             let child = if tracker == "root" {
                 name
             } else {
@@ -411,7 +445,12 @@ fn index_from(
 /// The index root's commit pins, all the way down: each tracker's
 /// `.newgit/pins/<name>`, read from that tracker's own repo, and for a merge
 /// by `by` from its landing too.
-pub fn index_of(project: &ProjectContext<'_>, root: &str, by: Option<&str>) -> ApiResult<List> {
+pub fn index_of(
+    project: &ProjectContext<'_>,
+    readers: &mut Readers,
+    root: &str,
+    by: Option<&str>,
+) -> ApiResult<List> {
     let mut index = List::new();
     let mut stack = vec![("root".to_owned(), root.to_owned())];
     while let Some((tracker, commit)) = stack.pop() {
@@ -424,7 +463,7 @@ pub fn index_of(project: &ProjectContext<'_>, root: &str, by: Option<&str>) -> A
             None => repo.dir(),
         };
         index.insert(tracker.clone(), commit.clone());
-        for (name, pin) in repos::pins_of(&dir, &commit) {
+        for (name, pin) in readers.pins(&dir, &commit) {
             let child = if tracker == "root" {
                 name
             } else {
@@ -442,7 +481,7 @@ pub fn index_of(project: &ProjectContext<'_>, root: &str, by: Option<&str>) -> A
 /// begins, as a thin pack, put at the commit's landing ref.
 pub fn receive_objects(
     project: &ProjectContext<'_>,
-    db: &Connection,
+    db: DbGuard<'_>,
     caller: &Caller,
     tracker: &str,
     commit: &str,
@@ -475,7 +514,7 @@ pub fn receive_objects(
             ),
         );
     }
-    let Some(facts) = project.facts(db, tracker)? else {
+    let Some(facts) = project.facts(&db, tracker)? else {
         return fail(
             404,
             format!(
@@ -490,7 +529,7 @@ pub fn receive_objects(
             format!("`{tracker}` is not in Git; `newgit merge` never carries it"),
         );
     }
-    let (who, _) = project.who_for(db, &facts, &project.who(caller))?;
+    let (who, _) = project.who_for(&db, &facts, &project.who(caller))?;
     policy::decide(
         &project.repo_of(tracker),
         false,
@@ -501,7 +540,11 @@ pub fn receive_objects(
     .map_err(|why| HttpError::new(403, why))?;
     // Checked to be in its audience's store, as any repo served is: the
     // landing borrows that store's objects.
-    let repo = project.served_tracker(db, tracker)?;
+    let repo = project.served_tracker(&db, tracker)?;
+    // Everything below reads and writes Git, which the db lock is not held
+    // for: every other request waits on it, a merge's other `objects` among
+    // them. What lands is checked again when the merge finishes.
+    drop(db);
     if !repo.exists() {
         return fail(
             404,
@@ -837,6 +880,20 @@ pub fn begin(
     begin: Begin,
     origin: &str,
 ) -> ApiResult<ApiResponse> {
+    begin_reading(project, db, caller, branch, begin, origin, &mut Readers::new())
+}
+
+/// [`begin`], reading through `readers`: a mirror's pull, which goes on to
+/// finish with the same ones.
+pub fn begin_reading(
+    project: &ProjectContext<'_>,
+    db: &Connection,
+    caller: &Caller,
+    branch: &str,
+    begin: Begin,
+    origin: &str,
+    readers: &mut Readers,
+) -> ApiResult<ApiResponse> {
     if caller.kind == "agent" {
         return fail(
             403,
@@ -877,7 +934,7 @@ pub fn begin(
     // The base is what its root commit pins, read here: every rule below
     // compares it with the list, so a base the merger wrote cannot hide a
     // tracker the merge moves.
-    let pinned = index_of(project, &base["root"], None).map_err(|_| {
+    let pinned = index_of(project, readers, &base["root"], None).map_err(|_| {
         HttpError::new(
             409,
             format!("the base this merge names was never `{branch}`: merge onto what it is now"),
@@ -892,16 +949,20 @@ pub fn begin(
             ),
         );
     }
+    let mut steps = crate::trace::steps("merge.begin");
+    steps.mark("checks");
     let reads = gather(project, db, caller, branch, &base, &list)?;
+    steps.mark("gather");
     let Authorized { writes, anchor } = authorize_merge(
         project,
-        &mut Readers::new(),
+        readers,
         caller,
         &base,
         &list,
         None,
         &reads,
     )?;
+    steps.mark("authorize");
     let until = Instant::now() + PENDING;
     project.app.merges.lock().insert(
         key(&project.key, branch, &list),
@@ -973,6 +1034,24 @@ pub fn finish(
     list: &List,
     moves: Option<&Value>,
 ) -> ApiResult<ApiResponse> {
+    finish_reading(project, db, caller, branch, base, list, moves, None)
+}
+
+/// [`finish`], with readers opened before it ([`Reading::open`]): a mirror's
+/// pull, which placed its commits and began through them. They are used
+/// only when the project is still the one, at the epoch, they were opened
+/// under.
+#[allow(clippy::too_many_arguments, reason = "finish's, and the readers")]
+pub fn finish_reading(
+    project: &ProjectContext<'_>,
+    db: DbGuard<'_>,
+    caller: &Caller,
+    branch: &str,
+    base: &List,
+    list: &List,
+    moves: Option<&Value>,
+    opened: Option<Reading>,
+) -> ApiResult<ApiResponse> {
     if caller.kind == "agent" {
         return fail(
             403,
@@ -982,9 +1061,13 @@ pub fn finish(
             ),
         );
     }
+    let mut steps = crate::trace::steps("merge.finish");
     let pending_key = key(&project.key, branch, list);
     let pending = project.app.merges.lock().get(&pending_key).cloned();
     let current = db::list_of(&db, &project.key, branch)?;
+    // The epoch its readers are opened under: they serve every attempt
+    // made under the same one (`Reading`).
+    let epoch = db::epoch(&db, &project.key)?;
     // Everything below until it lands reads Git, which the db lock is not
     // held for: every other request on the server waits on it.
     drop(db);
@@ -993,10 +1076,22 @@ pub fn finish(
         .log
         .wait_while(&format!("hold-finish-by-{}", caller.login));
     // What this finish asks of Git before it merges, read in process.
-    let mut readers = Readers::new();
+    let mut reading = match opened {
+        Some(opened)
+            if opened.epoch == epoch && opened.incarnation == project.info.incarnation =>
+        {
+            opened
+        }
+        _ => Reading {
+            readers: Readers::new(),
+            epoch,
+            incarnation: project.info.incarnation.clone(),
+        },
+    };
+    let readers = &mut reading.readers;
     let landed_already = current
         .as_ref()
-        .is_some_and(|current| landed_in(project, &mut readers, list, current));
+        .is_some_and(|current| landed_in(project, readers, list, current));
     if pending.is_none() && !landed_already {
         return fail(
             400,
@@ -1041,6 +1136,7 @@ pub fn finish(
             "this is not the index a merge began with: start the merge again",
         );
     };
+    steps.mark("pending");
     for (tracker, commit) in list {
         if pending.base.get(tracker) == Some(commit) {
             continue;
@@ -1054,12 +1150,21 @@ pub fn finish(
             );
         }
     }
-    if index_from(project, &list["root"], Some(&caller.login), &pending.base)? != *list {
+    steps.mark("has_commits");
+    if index_from(
+        project,
+        readers,
+        &list["root"],
+        Some(&caller.login),
+        &pending.base,
+    )? != *list
+    {
         return fail(
             400,
             "root's commit does not pin what this index says: push the root commit the merge made to its landing ref, then finish",
         );
     }
+    steps.mark("index_from");
     if !readers.is_ancestor(
         &project.tracker("root").view(&caller.login)?,
         &pending.base["root"],
@@ -1085,8 +1190,8 @@ pub fn finish(
     // Definitions are read from `main`: only there is a change to them a
     // barrier.
     let mut barrier = branch == "main"
-        && changes_definitions(project, &mut readers, &caller.login, &pending.base, list);
-    drop(readers);
+        && changes_definitions(project, readers, &caller.login, &pending.base, list);
+    steps.mark("barrier");
     let started = Instant::now();
     let until = started + TURN_WAIT;
     // Another merge holding the roots longer than a landing waits is not a
@@ -1142,6 +1247,7 @@ pub fn finish(
         };
         let outcome = attempt.run(
             project,
+            &mut reading,
             &mut composer,
             held.as_ref(),
             turn.as_ref(),
@@ -1166,6 +1272,27 @@ pub fn finish(
             Err(error) if waits(&error) => lost += 1,
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// A finish's readers, and the project's incarnation and epoch they were
+/// opened under: kept for every attempt while those hold.
+pub struct Reading {
+    pub readers: Readers,
+    epoch: u64,
+    incarnation: String,
+}
+
+impl Reading {
+    /// Readers for `project` as it is now, its epoch read before any is
+    /// opened.
+    pub fn open(project: &ProjectContext<'_>) -> ApiResult<Self> {
+        let db = project.app.db.lock();
+        Ok(Self {
+            readers: Readers::new(),
+            epoch: db::epoch(&db, &project.key)?,
+            incarnation: project.info.incarnation.clone(),
+        })
     }
 }
 
@@ -1301,6 +1428,7 @@ impl Attempt<'_> {
     fn run(
         &self,
         at: &ProjectContext<'_>,
+        reading: &mut Reading,
         composer: &mut Composer,
         held: Option<&Hold<'_>>,
         turn: Option<&Turn<'_>>,
@@ -1310,12 +1438,27 @@ impl Attempt<'_> {
         let app = at.app;
         let login = &self.caller.login;
         let branch = self.branch;
-        // One reader per repository for the whole attempt (#445).
-        let readers = &mut Readers::new();
+        let mut steps = crate::trace::steps("merge.attempt");
         let db = app.db.lock();
         // The project as it is now: its rows, links, and the caller's
         // membership.
         let project = ProjectContext::load(app, &db, self.caller, &at.id)?;
+        // One reader per repository for the whole attempt (#445), kept from
+        // the finish's checks or the attempt before while the project is the
+        // same one and no landing has moved its epoch since they were
+        // opened: only a landing that changes the definitions moves a store,
+        // and with it what a repository borrows, which its reader read when
+        // it started. The recheck below compares the epoch again, under the
+        // roots' hold.
+        let epoch = db::epoch(&db, &project.key)?;
+        if reading.epoch != epoch || reading.incarnation != project.info.incarnation {
+            *reading = Reading {
+                readers: Readers::new(),
+                epoch,
+                incarnation: project.info.incarnation.clone(),
+            };
+        }
+        let readers = &mut reading.readers;
         let Some(head) = db::list_of(&db, &project.key, branch)? else {
             return fail(404, format!("no branch `{branch}` in {}", project.key));
         };
@@ -1331,7 +1474,6 @@ impl Attempt<'_> {
             )
             .map(Outcome::Landed);
         }
-        let epoch = db::epoch(&db, &project.key)?;
         let reads = gather(&project, &db, self.caller, branch, self.base, self.list)?;
         let seen = seen_by(
             &project,
@@ -1340,6 +1482,7 @@ impl Attempt<'_> {
             head.keys().chain(self.list.keys()).chain(self.base.keys()),
         )?;
         drop(db);
+        steps.mark("load_gather_seen");
         // The rules at the head it merges onto, never at its base.
         let authorized = authorize_merge(
             &project,
@@ -1357,6 +1500,7 @@ impl Attempt<'_> {
             );
         }
         let asked = check_moves(self.moves, &authorized.writes, branch, self.list)?;
+        steps.mark("authorize");
         // Merged outside any lock, unless it holds its roots: a fast-forward
         // when the branch did not move; re-made on the head when what landed
         // since changed other paths; Git's merge otherwise.
@@ -1386,7 +1530,9 @@ impl Attempt<'_> {
         // What lands, authorized at the head it lands on: what the merge
         // made (a file another landing moved into a tracker, carrying the
         // merger's edit) is the merger's change too.
+        steps.mark("merge");
         let landing = self.lands(&project, readers, &head, &target)?;
+        steps.mark("lands");
         app.log.pause(&format!("delay-merge-by-{login}"));
         // Its roots, waited for as long as its turn allows: the merge it
         // made stays good while it waits.
@@ -1407,6 +1553,7 @@ impl Attempt<'_> {
         let Some(hold) = held.or(own.as_ref()) else {
             return Err(HttpError::internal("a merge landed without its roots held"));
         };
+        steps.mark("hold");
         // The recheck. The roots are held, so nothing lands on the branch
         // until this does or gives up.
         let db = app.db.lock();
@@ -1441,6 +1588,7 @@ impl Attempt<'_> {
         if landing.bumps && !self.barrier {
             return Ok(Outcome::Barrier);
         }
+        steps.mark("recheck");
         let db = app.db.lock();
         if db::list_of(&db, &project.key, branch)?.as_ref() != Some(&now)
             || db::epoch(&db, &project.key)? != epoch
@@ -1450,7 +1598,7 @@ impl Attempt<'_> {
         }
         let project = ProjectContext::load(app, &db, self.caller, &at.id)?;
         let asked = follow(&project, readers, login, asked, self.list, &target);
-        let mut prepared = prepare(&project, &db, login, branch, &now, &target, &asked)?;
+        let mut prepared = prepare(&project, readers, &db, login, branch, &now, &target, &asked)?;
         if landing.bumps
             && let Some(change) = prepared.landing.entry.homes.get_mut(&project.key)
         {
@@ -1458,6 +1606,7 @@ impl Attempt<'_> {
         }
         prepared.landing.epochs = vec![(project.key.clone(), epoch)];
         drop(db);
+        steps.mark("prepare");
         // Each tracker's new commits into a store that may hold them whether
         // or not this lands, outside the db lock and inside the roots' hold:
         // copied in process, each landing's own ref dropped once the hold is.
@@ -1465,11 +1614,26 @@ impl Attempt<'_> {
         for (target, borrow, commit) in &prepared.placements {
             placed.extend(target.place(readers, login, commit, borrow)?);
         }
+        steps.mark("place");
         let landed = app.log.land_holding(app, prepared.landing, hold);
+        steps.mark("land");
         drop(own);
-        for (landing, reference) in placed {
-            let _ = repos::git(&landing, &["update-ref", "-d", &reference]);
+        // Each landing's own ref, dropped once the hold is and the landing
+        // is in, without the merger waiting: a branch in the store names the
+        // commit now. Until then the ref is what keeps the commit's history
+        // from being collected where the store lacks a ref to it (the copy
+        // reuses what the store has; `Repo::place`), so a landing refused
+        // here leaves it for the attempt or the merge after. One a crash
+        // leaves behind is as harmless as it was when the drop came before
+        // the answer.
+        if landed.is_ok() && !placed.is_empty() {
+            std::thread::spawn(move || {
+                for (landing, reference) in placed {
+                    let _ = repos::git(&landing, &["update-ref", "-d", &reference]);
+                }
+            });
         }
+        steps.mark("drop_placed");
         let db = app.db.lock();
         let (behind, pending) = match landed {
             Ok(landed) => (
@@ -1644,6 +1808,7 @@ struct Prepared {
 /// more readable than it was, and one that is has made all of it.
 fn prepare(
     project: &ProjectContext<'_>,
+    readers: &mut Readers,
     db: &Connection,
     by: &str,
     branch: &str,
@@ -1657,8 +1822,15 @@ fn prepare(
         let mut at = BTreeMap::new();
         for (tracker, commit) in list {
             if !project.links.contains_key(tracker) {
-                let view = project.tracker(tracker).view(by)?;
-                at.insert(tracker.clone(), (view, commit.clone()));
+                // A commit already on the branch is in its store; only one
+                // the merge brings may wait in the merger's landing.
+                let repo = project.tracker(tracker);
+                let dir = if base.get(tracker) == Some(commit) {
+                    repo.dir()
+                } else {
+                    repo.view(by)?
+                };
+                at.insert(tracker.clone(), (dir, commit.clone()));
             }
         }
         let after = policy::load_definitions_at(
@@ -1667,6 +1839,7 @@ fn prepare(
             &project.id,
             names.iter().map(String::as_str),
             &at,
+            readers,
         );
         // A definition the client would refuse to load never lands.
         if after.values().any(|facts| facts.mount_refused.is_some()) {
