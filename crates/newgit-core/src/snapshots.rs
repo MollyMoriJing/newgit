@@ -155,6 +155,7 @@ pub fn lock(repo: &Utf8Path) -> Result<File> {
     let lock = File::create(&path).map_err(|source| NewgitError::io(&path, source))?;
     lock.lock()
         .map_err(|source| NewgitError::io(&path, source))?;
+    crate::git::reads::lock_taken();
     Ok(lock)
 }
 

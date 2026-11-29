@@ -98,6 +98,7 @@ impl InstanceLock {
                 }
                 Err(TryLockError::Error(source)) => return Err(NewgitError::io(&path, source)),
             }
+            crate::git::reads::lock_taken();
             // `cleanup` deleted the file while this waited on it: whoever
             // opens the path now gets a different file, so this one is no
             // longer the lock.

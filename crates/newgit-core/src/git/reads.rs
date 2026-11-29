@@ -14,10 +14,14 @@
 //!   reads. That `cat-file` resolves each name when asked, against the refs
 //!   and objects on disk then, as a new Git would: a loose ref is read from
 //!   its file each time, `packed-refs` is reread when it changed, and an
-//!   object it cannot find has it look at the packs again. So nothing it
-//!   answers needs invalidating. What it reads once, when it starts, is left
-//!   to a new Git: names that read the index (`:path`) or config
-//!   (`@{upstream}`).
+//!   object it cannot find has it scan the pack directory again. What it
+//!   reads once, when it starts, it never reads again: config, the index,
+//!   `objects/info/alternates`, and the packs it has open, which stay
+//!   readable after a `gc` deletes them. So names that read the index
+//!   (`:path`) or config (`@{upstream}`) are left to a new Git, and the
+//!   `cat-file` is started again after anything that can delete objects
+//!   ([`pruned`]) and after newgit writes alternates itself
+//!   ([`wrote_outside_git`]).
 //! - **The answer Git gave last time**, for a read repeated with no write in
 //!   between: `for-each-ref`, `show-ref`, `config --get…`, `rev-list` and
 //!   the `rev-parse` forms the `cat-file` does not answer. Every Git newgit
@@ -27,12 +31,18 @@
 //!   and every hook or check newgit waits for ([`foreign`]). A write
 //!   makes every kept answer old, in every repository: a push to a local
 //!   path writes another repository's refs, and a hook can run anything. An
-//!   answer is kept only when no write ran while it was asked.
+//!   answer is kept only when no write ran while it was asked. Taking a
+//!   lock another process also takes ([`lock_taken`]) makes every kept
+//!   answer old as well: what that process wrote under it is read after.
+//!   Once newgit leaves a process running ([`lingering`]), nothing is
+//!   answered here for the rest of the command.
 //! - **Answers that cannot change**: `merge-base` and `merge-base
-//!   --is-ancestor` of two commit ids (a commit's parents are part of its
-//!   id; only a shallow repository's cut can move, so those are asked each
-//!   time), and where a repository keeps things (`rev-parse --git-path`,
-//!   `--show-object-format`), kept while the directory is the same one.
+//!   --is-ancestor` of two commit ids, answered only while the repository
+//!   has both as commits (a commit's parents are part of its id; Git peels
+//!   a tag's id; only a shallow repository's cut can move, so those are
+//!   asked each time), and where a repository keeps things (`rev-parse
+//!   --git-path`, `--show-object-format`), kept while the directory is the
+//!   same one.
 //!
 //! What another process does to a repository while this one runs is seen
 //! as before: a read that was not kept asks Git, and the `cat-file` reads
@@ -62,8 +72,35 @@ static WRITING: AtomicUsize = AtomicUsize::new(0);
 /// Moves at the start and the end of every Git that can delete objects.
 static PRUNING: AtomicU64 = AtomicU64::new(0);
 
-/// Git commands that can delete objects from a repository.
-const PRUNES: &[&str] = &["gc", "prune", "prune-packed", "repack", "maintenance"];
+/// Git commands that can delete objects from a repository, and those that
+/// run hooks, which can run anything: a local push runs the other
+/// repository's `pre-receive` (newgit's own, for an outbox); a commit, a
+/// checkout or a merge the developer's.
+const PRUNES: &[&str] = &[
+    "gc",
+    "prune",
+    "prune-packed",
+    "repack",
+    "maintenance",
+    "am",
+    "checkout",
+    "cherry-pick",
+    "clone",
+    "commit",
+    "merge",
+    "pull",
+    "push",
+    "rebase",
+    "receive-pack",
+    "revert",
+    "send-pack",
+    "switch",
+    "worktree",
+];
+
+/// Long-running processes this command started and left running (a
+/// resource's server): from the first, nothing is answered here again.
+static LINGERING: AtomicUsize = AtomicUsize::new(0);
 
 /// The `-c` [`super::command`] adds itself, left out of what names a
 /// repository here so a read made with it and one made without share.
@@ -98,7 +135,36 @@ pub fn finish() {
 
 /// Whether reads are answered here.
 pub fn answering() -> bool {
-    ANSWERING.load(Ordering::SeqCst)
+    ANSWERING.load(Ordering::SeqCst) && LINGERING.load(Ordering::SeqCst) == 0
+}
+
+/// A lock another process also takes (an instance's, the store's, a
+/// repository's fetch lock) is now held: what that process wrote while it
+/// held it is on disk, and every kept answer is old.
+pub fn lock_taken() {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// newgit started a process it leaves running (a resource's server): it
+/// may run any Git at any time, so for the rest of this process nothing is
+/// answered here, and each long-lived `cat-file` goes.
+pub fn lingering() {
+    LINGERING.fetch_add(1, Ordering::SeqCst);
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    PRUNING.fetch_add(1, Ordering::SeqCst);
+    lock(&SESSIONS).clear();
+    lock(&KEPT).clear();
+    lock(&ANCESTRY).clear();
+    crate::objects::forget_read();
+}
+
+/// newgit changed how the repository at `dir` finds objects without a Git
+/// (it wrote `objects/info/alternates`): its long-lived `cat-file`, which
+/// read that once, goes, and every kept answer is old.
+pub fn wrote_outside_git(dir: &str) {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let there = identity(dir);
+    lock(&SESSIONS).retain(|_, session| there.is_none() || session.identity != there);
 }
 
 /// Objects newgit puts in place itself, without a Git: a write, until it
@@ -449,7 +515,7 @@ fn rev_parse(
         return match found {
             Found::Object { id, .. } => output(0, format!("{id}\n").into_bytes()).into(),
             // `--verify` takes a full id as it is, there or not.
-            Found::Missing if verify && quiet && is_full_id(name) => {
+            Found::Missing if verify && is_full_id(name) => {
                 output(0, format!("{name}\n").into_bytes()).into()
             }
             Found::Missing if verify && quiet => output(1, Vec::new()).into(),
@@ -576,6 +642,8 @@ enum Ancestry {
 
 /// `(location, A, B)` → what was asked of them.
 type AncestryKey = (Vec<String>, String, String);
+/// What was asked. A commit a `gc` deleted since is caught before any of it
+/// is answered: both ids must be commits the repository has now.
 static ANCESTRY: LazyLock<Mutex<HashMap<AncestryKey, Vec<Ancestry>>>> =
     LazyLock::new(Default::default);
 
@@ -593,6 +661,16 @@ fn merge_base(
         _ => return None,
     };
     if !is_full_id(a) || !is_full_id(b) || shallow(read.dir) {
+        return None;
+    }
+    // Ids of commits, and both here now: Git peels a tag's id to its commit,
+    // which a merge base of the two then names in place of the tag, and has
+    // nothing to say of a commit a `gc` deleted.
+    let commits = with_session(read, |session| {
+        let commit = |found: Found| matches!(found, Found::Object { kind, .. } if kind == "commit");
+        Ok(commit(session.info(a)?) && commit(session.info(b)?))
+    })?;
+    if !commits {
         return None;
     }
     let key = |a: &String, b: &String| (read.location.clone(), a.clone(), b.clone());
@@ -773,6 +851,10 @@ pub struct Session {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     identity: Option<Identity>,
+    /// [`pruned`] when it started: the packs it holds open stay readable
+    /// after a `gc` deletes them, so once that has moved it is started
+    /// again.
+    pruned: u64,
 }
 
 impl std::fmt::Debug for Session {
@@ -791,6 +873,7 @@ impl Session {
     /// A `cat-file` in the repository Git `location` (`-C <dir>` or
     /// `--git-dir=<dir>`, with any `-c`) names.
     pub fn start(location: &[String]) -> std::io::Result<Session> {
+        let pruned = pruned();
         let mut child = super::command()
             .args(location)
             .args(["cat-file", &format!("--batch-command={FORMAT}")])
@@ -805,6 +888,7 @@ impl Session {
             stdin,
             stdout,
             identity: None,
+            pruned,
         })
     }
 
@@ -832,6 +916,12 @@ impl Session {
             return Ok(Found::Other);
         }
         Err(broken("an answer cat-file does not give"))
+    }
+
+    /// Whether it still reads what a new `cat-file` would: no `gc` or
+    /// `prune` has run since it started.
+    pub fn current(&self) -> bool {
+        self.pruned == pruned()
     }
 
     /// What `name` is in the repository now.
@@ -895,7 +985,7 @@ static SESSIONS: LazyLock<Mutex<HashMap<Vec<String>, Session>>> = LazyLock::new(
 
 /// `ask` of the long-lived `cat-file` in `read`'s repository, started if
 /// it is not yet, or again if the repository at that path is another one
-/// now. `None` when it cannot be asked (the repository is gone, the
+/// now or something that can delete objects ran since it started. `None` when it cannot be asked (the repository is gone, the
 /// `cat-file` ended): the caller asks Git its own way.
 fn with_session<R>(
     read: &Read<'_>,
@@ -917,7 +1007,7 @@ pub fn shared<R>(
     let mut sessions = lock(&SESSIONS);
     if sessions
         .get(location)
-        .is_some_and(|session| session.identity != Some(here))
+        .is_some_and(|session| session.identity != Some(here) || !session.current())
     {
         sessions.remove(location);
     }
@@ -986,9 +1076,28 @@ mod tests {
             "-C /r notes --ref list add abc",
             "-C /r remote add origin x",
             "-C /r hash-object -w --stdin",
+            "-C /r commit -m x",
             "-C /r",
         ] {
             assert!(!is_read(&args(write)), "{write}");
+        }
+    }
+
+    #[test]
+    fn what_can_delete_objects_or_run_hooks_prunes() {
+        for (line, prunes) in [
+            ("-C /r gc --prune=now", true),
+            ("-C /r push /o refs/heads/x", true),
+            ("-C /r commit -q -m x", true),
+            ("-C /r checkout -q x", true),
+            ("-C /r merge --ff-only x", true),
+            ("clone -q /a /b", true),
+            ("-C /r", true),
+            ("-C /r update-ref refs/x abc", false),
+            ("-C /r fetch -q /o x", false),
+        ] {
+            let writing = Writing::begin(&args(line)).expect("a write");
+            assert_eq!(writing.prunes, prunes, "{line}");
         }
     }
 

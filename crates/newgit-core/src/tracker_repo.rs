@@ -1857,6 +1857,7 @@ fn update_held_sealed<T>(
         .map_err(|source| NewgitError::io(&lock_path, source))?;
     lock.lock()
         .map_err(|source| NewgitError::io(&lock_path, source))?;
+    crate::git::reads::lock_taken();
     let mut held = read_held_sealed(&file)?;
     let (changed, out) = change(&mut held);
     if changed {

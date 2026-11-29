@@ -309,6 +309,7 @@ impl GitSource {
             .map_err(|source| NewgitError::io(&lock_path, source))?;
         lock.lock()
             .map_err(|source| NewgitError::io(&lock_path, source))?;
+        crate::git::reads::lock_taken();
 
         if let Err(error) = self.prepare_template(template, rev, sparse, carry) {
             let _ = std::fs::remove_dir_all(template);
@@ -648,6 +649,8 @@ impl GitSource {
         if std::fs::read_to_string(&alternates).ok().as_deref() != Some(objects.as_str()) {
             std::fs::write(&alternates, objects)
                 .map_err(|error| NewgitError::io(&alternates, error))?;
+            // A `cat-file` started before read the old list once.
+            crate::git::reads::wrote_outside_git(outbox.as_str());
         }
         Ok(())
     }
@@ -2336,7 +2339,10 @@ pub(crate) fn steps_lock(location: &[&str], waiting: Option<&str>) -> Result<std
     let path = Utf8Path::new(path.trim());
     let lock = std::fs::File::create(path).map_err(|source| NewgitError::io(path, source))?;
     match lock.try_lock() {
-        Ok(()) => return Ok(lock),
+        Ok(()) => {
+            crate::git::reads::lock_taken();
+            return Ok(lock);
+        }
         Err(std::fs::TryLockError::WouldBlock) => {
             if let Some(waiting) = waiting {
                 eprintln!("{waiting}");
@@ -2346,6 +2352,7 @@ pub(crate) fn steps_lock(location: &[&str], waiting: Option<&str>) -> Result<std
     }
     lock.lock()
         .map_err(|source| NewgitError::io(path, source))?;
+    crate::git::reads::lock_taken();
     Ok(lock)
 }
 

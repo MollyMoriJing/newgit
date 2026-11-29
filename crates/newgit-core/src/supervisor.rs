@@ -221,6 +221,9 @@ impl Supervisor {
                 pid,
             });
         }
+        // It runs on after this returns and may run any Git at any time:
+        // from here on this process asks Git each time.
+        crate::git::reads::lingering();
 
         if let Some(parent) = log_path.parent() {
             create_dir_all(parent)?;

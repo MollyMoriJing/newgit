@@ -66,7 +66,10 @@ fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// A repository to read, with reads answered: on for the whole process,
+/// and said here so no test depends on another having said it first.
 fn repo() -> (tempfile::TempDir, Utf8PathBuf) {
+    reads::answer_reads();
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = Utf8PathBuf::from_path_buf(temp.path().canonicalize().expect("canonical"))
         .expect("utf-8")
@@ -119,6 +122,7 @@ fn answers_are_what_git_says() {
         vec!["rev-parse", "--verify", "refs/heads/nothing"],
         vec!["rev-parse", "--verify", "refs/heads/nothing^{commit}"],
         vec!["rev-parse", "--verify", "-q", absent],
+        vec!["rev-parse", "--verify", absent],
         vec![
             "rev-parse",
             "--verify",
@@ -359,5 +363,50 @@ fn an_object_pruned_is_not_read_as_there() {
             .expect("read")
             .is_none(),
         "a commit gc removed is read as there"
+    );
+}
+
+/// `merge-base` peels a tag's id to its commit; the merge base it names is
+/// then not the tag, so it cannot answer `--is-ancestor` of the tag.
+#[test]
+fn ancestry_of_a_tag_id_is_gits() {
+    let (_temp, dir) = repo();
+    let first = commit(&dir, "a");
+    let second = commit(&dir, "b");
+    write(&dir, &["tag", "-a", "-m", "t", "v1", &first]);
+    let tag = write(&dir, &["rev-parse", "v1"]);
+    assert_ne!(tag, first);
+    for (a, b) in [(&tag, &second), (&second, &tag), (&tag, &tag)] {
+        same_as_git(&dir, &["merge-base", a, b]);
+        same_as_git(&dir, &["merge-base", "--is-ancestor", a, b]);
+        same_as_git(&dir, &["merge-base", "--is-ancestor", b, a]);
+    }
+}
+
+/// `objects/info/alternates` written without a Git, as `ensure_outbox`
+/// writes it: a `cat-file` started before read the old list, so it goes.
+#[test]
+fn alternates_newgit_writes_itself_are_followed() {
+    let (_temp, source) = repo();
+    let id = commit(&source, "a");
+    let borrower = source.parent().expect("parent").join("borrower.git");
+    write(&source, &["init", "-q", "--bare", borrower.as_str()]);
+    assert_eq!(
+        newgit_git(&borrower, &["cat-file", "-e", &id])
+            .status
+            .code(),
+        Some(1)
+    );
+    std::fs::write(
+        borrower.join("objects/info/alternates"),
+        format!("{}\n", source.join(".git/objects")),
+    )
+    .expect("written");
+    reads::wrote_outside_git(borrower.as_str());
+    same_as_git(&borrower, &["cat-file", "-e", &id]);
+    assert!(
+        newgit_git(&borrower, &["cat-file", "-e", &id])
+            .status
+            .success()
     );
 }

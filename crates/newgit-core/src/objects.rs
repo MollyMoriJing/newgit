@@ -413,6 +413,9 @@ impl Objects {
                 return Ok(answer);
             }
         }
+        if self.own.as_ref().is_some_and(|own| !own.current()) {
+            self.own = None;
+        }
         if self.own.is_none() {
             let location = ["-C".to_owned(), self.repo.to_string()];
             self.own = Some(

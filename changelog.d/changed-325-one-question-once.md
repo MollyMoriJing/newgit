@@ -12,7 +12,10 @@
   merge base answers ancestry both ways round; and a listing or config read
   repeated with no write in between gets the answer Git already gave. Every
   Git newgit starts that is not a read counts as a write and makes those
-  answers old, as do a resource's hooks. `newgit serve` and the
-  long-running commands are unchanged. On the newgit project a warm push
+  answers old, as do a resource's hooks and taking a lock another process
+  also takes; anything that can delete objects (`gc`, a Git that runs
+  hooks) starts each `cat-file` again. A command that leaves a resource's
+  server running asks Git directly from then on. `newgit serve`, the
+  long-running commands and the `endpoint-*` steps are unchanged. On the newgit project a warm push
   starts ~60 fewer Git processes and reads about a quarter as many objects
   out of Git.
