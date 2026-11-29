@@ -5553,7 +5553,10 @@ impl BranchManager {
 
     /// Whether `tracker` is one `branch` dropped whose branch, at `tip`, is
     /// something root's `main` already pins: at or behind the tracker's pin
-    /// in root's `main` here, or on the remote as last fetched. Pins only
+    /// in root's `main` here, or on the remote as last fetched, or in the
+    /// root commit of the instance's base (for a `main` whose line was
+    /// replaced since, `pull --remote --force`, which an instance still on
+    /// the old pin did not follow). Pins only
     /// move forward on `main`, so whatever pin the instance was given (at
     /// spawn, from any base, or by a `git pull` of `main` since) is at or
     /// behind it. That is the #495 case, a pin ahead of this machine's
@@ -5567,11 +5570,17 @@ impl BranchManager {
             return false;
         }
         let project = &self.store.paths().project_root;
+        let base_root = || {
+            let base = branch.base_rev.as_deref()?;
+            let (_, root) = crate::compose::read_root(project, base).ok()??;
+            Some(root)
+        };
         let roots = [
             self.source
                 .rev_parse(&local_tracker_ref(&self.root.name, "main"))
                 .ok(),
             self.remote_main_of(&self.root.name),
+            base_root(),
         ];
         let mut seen = BTreeSet::new();
         roots
@@ -5579,13 +5588,10 @@ impl BranchManager {
             .flatten()
             .filter(|root| seen.insert(root.clone()))
             .any(|root| {
-                let pin = (|| -> Result<Option<String>> {
-                    let mut objects = crate::objects::Objects::open(project)?;
-                    let tree = objects.commit(&root)?.tree;
-                    Ok(crate::compose::pins_in(&mut objects, &tree)?.remove(tracker))
-                })();
-                pin.ok()
-                    .flatten()
+                let Ok(mut objects) = crate::objects::Objects::open(project) else {
+                    return false;
+                };
+                pin_of(&mut objects, &root, tracker)
                     .is_some_and(|pin| self.source.is_ancestor(tip, &pin).unwrap_or(false))
             })
     }
@@ -11390,14 +11396,14 @@ impl BranchManager {
         // could merge what was discarded. A target never exported to has no
         // record, so a branch of nothing still goes nowhere (#495).
         let mut exporting = routing.exporting.clone();
+        let mut by_record: Vec<(&ExportTarget, String)> = Vec::new();
         for target in targets.iter().filter(|target| target.branches) {
             if !exporting.iter().any(|known| known.name == target.name)
-                && self
+                && let Ok(record) = self
                     .source
                     .rev_parse(&pushed_branch_ref(&target.name, &branch.slug))
-                    .is_ok_and(|record| self.record_holds_more(target, &record))
             {
-                exporting.push(target);
+                by_record.push((target, record));
             }
         }
         // What `head` was split into when the caller says, the instance's
@@ -11407,7 +11413,7 @@ impl BranchManager {
         for definition in self
             .carved_definitions()
             .into_iter()
-            .filter(|_| from_branches && !exporting.is_empty())
+            .filter(|_| from_branches && !(exporting.is_empty() && by_record.is_empty()))
         {
             let commit = [format!("instances/{}", branch.slug), "main".to_owned()]
                 .iter()
@@ -11420,9 +11426,27 @@ impl BranchManager {
                 list.insert(definition.name.clone(), commit);
             }
         }
+        // A target here only by its record goes on getting the branch while
+        // what newgit put there is not inside the view about to go there: a
+        // reset took commits out of it. Merged, or a branch of nothing from
+        // before #495, it is inside, and the instance stops exporting there.
+        // Told by the record's compose note when it has one, which costs no
+        // compose; otherwise by composing (below).
+        let mut undecided = BTreeSet::new();
+        for (target, record) in &by_record {
+            match self.record_inside_view(target, record, &list) {
+                Some(true) => {}
+                Some(false) => exporting.push(target),
+                None => {
+                    undecided.insert(target.name.clone());
+                    exporting.push(target);
+                }
+            }
+        }
         let exports: Vec<BranchExport> = exporting
             .iter()
-            .map(|target| {
+            .filter_map(|target| {
+                // `Ok(None)`: the record is inside the view, nothing to push.
                 let result = (|| {
                     // What newgit last put there, by its own record. Never
                     // what a fetch of the target says it holds: that is
@@ -11431,6 +11455,13 @@ impl BranchManager {
                     let recorded = self.source.rev_parse(&pushed_ref).ok();
                     let (trackers, view) =
                         self.compose_export(target, &list, &format!("instances/{}", branch.slug))?;
+                    if undecided.contains(&target.name)
+                        && let Some(recorded) = &recorded
+                        && (*recorded == view.tip
+                            || self.source.is_ancestor(recorded, &view.tip)?)
+                    {
+                        return Ok(None);
+                    }
                     let behind = match &recorded {
                         Some(recorded) => {
                             *recorded != view.tip
@@ -11459,7 +11490,7 @@ impl BranchManager {
                     )?;
                     self.source.update_ref(&pushed_ref, &view.tip)?;
                     self.record_branch_export(branch, target, &view.tip, view.tip == head)?;
-                    Ok::<_, NewgitError>(BranchExported {
+                    Ok::<_, NewgitError>(Some(BranchExported {
                         replaced,
                         same_commits: view.tip == head,
                         withheld: trackers
@@ -11467,9 +11498,14 @@ impl BranchManager {
                             .filter(|tracker| tracker.reason == ExportReason::Withheld)
                             .map(|tracker| tracker.name)
                             .collect(),
-                    })
+                    }))
                 })();
-                BranchExport {
+                let result = match result {
+                    Ok(None) => return None,
+                    Ok(Some(exported)) => Ok(exported),
+                    Err(error) => Err(error),
+                };
+                Some(BranchExport {
                     target: target.name.clone(),
                     url: target.push_url(),
                     repo: target.url.clone(),
@@ -11480,7 +11516,7 @@ impl BranchManager {
                         .any(|known| known.name == target.name),
                     branch: branch.source_ref.clone(),
                     result: result.map_err(|error| error.to_string()),
-                }
+                })
             })
             .collect();
         // The work is split into trackers by now, so this is where `gh`
@@ -11492,17 +11528,27 @@ impl BranchManager {
     }
 
     /// Whether `record`, what newgit last put on `target` as an instance's
-    /// branch, holds something the target's `main` (as this machine last
-    /// exported it, `refs/newgit/exports/<target>/pushed`) lacks: only then
-    /// does a push with no work there still have to move it. A branch that
-    /// is all `main` (merged, or one of nothing from before #495) is left
-    /// as it is, so the instance stops exporting there. Followed whenever
-    /// `main`'s record is missing, which cannot tell.
-    fn record_holds_more(&self, target: &ExportTarget, record: &str) -> bool {
-        let Ok(main) = self.source.rev_parse(&export_ref(&target.name, "pushed")) else {
-            return true;
-        };
-        !self.source.is_ancestor(record, &main).unwrap_or(false)
+    /// branch, is inside the view of it `list` composes to, told without
+    /// composing: by the root commit the record was composed from (its
+    /// compose note), which is inside exactly when it is an ancestor of the
+    /// root commit `list` has for the target. Composing is deterministic,
+    /// one root commit to one view commit, so that is the record being an
+    /// ancestor of the view. None when the record has no note here, or names
+    /// another root: composing decides then.
+    fn record_inside_view(
+        &self,
+        target: &ExportTarget,
+        record: &str,
+        list: &BTreeMap<String, String>,
+    ) -> Option<bool> {
+        let root_name = target.declared_by();
+        let now = list.get(root_name)?;
+        let project = &self.store.paths().project_root;
+        let (noted_by, noted) = crate::compose::read_root(project, record).ok()??;
+        if noted_by != root_name {
+            return None;
+        }
+        Some(noted == *now || self.source.is_ancestor(&noted, now).ok()?)
     }
 
     /// Record in `branch`'s workspace, as `refs/remotes/<target>/<branch>`,
@@ -17804,6 +17850,17 @@ fn is_rejected(error: &NewgitError) -> bool {
 /// Where the project repo keeps the `branch` of a tracker in Git (`main`,
 /// `instances/<slug>`): its own refs, so what it composes from is never
 /// borrowed.
+/// The commit root commit `root` pins tracker `id` at, through each
+/// tracker it is mounted inside (`t3code__repos` is `repos` in t3code's pin).
+fn pin_of(objects: &mut crate::objects::Objects, root: &str, id: &str) -> Option<String> {
+    let mut commit = root.to_owned();
+    for name in id.split(crate::tracker::ID_SEPARATOR) {
+        let tree = objects.commit(&commit).ok()?.tree;
+        commit = crate::compose::pins_in(objects, &tree).ok()?.remove(name)?;
+    }
+    Some(commit)
+}
+
 fn local_tracker_ref(tracker: &str, branch: &str) -> String {
     format!("refs/newgit/trackers/{tracker}/{branch}")
 }
