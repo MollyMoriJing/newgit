@@ -848,7 +848,10 @@ impl Repo {
 
     /// Remove this tracker's stored rooted history from this store, which it
     /// has left: its served namespace and its state ref (`rooted`). Composed
-    /// again where it is now, on the next read or in the background.
+    /// again where it is now, on the next read or in the background. And
+    /// every mirror view kept here that is rooted at it or reads it
+    /// (`mirror::views`), for the same reason: what it reaches was kept for
+    /// this store's readers.
     fn remove_rooted(&self) -> ApiResult<()> {
         let Some(tracker) = self
             .namespace
@@ -857,6 +860,7 @@ impl Repo {
         else {
             return Ok(());
         };
+        crate::mirror::views::remove_reading(&self.dir(), tracker)?;
         let mut refs = list_refs(&self.dir(), &crate::rooted::prefix(tracker))?;
         refs.extend(list_refs(&self.dir(), &crate::rooted::state_ref(tracker))?);
         if refs.is_empty() {

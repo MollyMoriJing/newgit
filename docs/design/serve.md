@@ -826,8 +826,11 @@ Resolved loudly; each is reversible.
       root commit to its composition (`map/`), each view commit to the
       root commit that made it (`back/`, what composing's note says), and
       names the root commits whose whole history is in the map (`tips`,
-      where the next walk stops); its parents are the views last asked
-      for, so a collection keeps what `main` reaches. A run composes only
+      where the next walk stops); its parent is the view of the tracker's
+      pin on `main` (every run composes the pin too), so a collection keeps
+      what `main` reaches and nothing older a run asked for. A root asked
+      for that the walk from the tips does not reach (its view collected
+      since) is walked again from the start. A run composes only
       the root commits it has not (`compose::extend`, the same code and so
       the same ids), notes in the scratch repository the views a split
       there will read (`compose::note_views`), and swaps the state ref in
@@ -842,7 +845,21 @@ Resolved loudly; each is reversible.
       store or `public` (rooted's rule: the store then holds nothing its
       readers may not already read), and `public` trackers' pins are
       copied in first; a set that reads anything else, a linked tracker or
-      a private store, is composed per run as before (*Known limits*). The
+      a private store, is composed per run as before (*Known limits*).
+      **A kept view never outlives what it was kept for.** A store serves
+      any object it holds by id to whoever reads any repository in it, so
+      what a kept view reaches stays readable there until it is collected.
+      So: when a tracker leaves a store (`Repo::remove_rooted`, where its
+      stored rooted history goes), every kept view there rooted at it or
+      reading it goes too; each write checks, in its ref transaction, that
+      the tracker's `HEAD` is still in that store; and after every landing
+      the export thread sweeps the project's stores, removing each kept
+      view `main` would not write now (another store, a set or rule no
+      target asks for since a tracker stopped shipping or a target went)
+      and each whose tips are not all behind its tracker's pin on `main` as
+      it is then (a purge, `pull --remote --force` then `merge main`, or a
+      rewind). What only it reached goes at the next collection
+      (`serve_mirror_kept_views_lifetime.rs`). The
       first run after this composes the whole history once (t3code: 9 s);
       after that a one-line change on t3code's mirror lands in about
       1.7 s from delivery, of which the views are about 0.1 s and

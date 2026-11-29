@@ -21,9 +21,19 @@
 //! root commit composed to, in rooted's encoding), `back/…` (for each view
 //! commit, the root commit that made it: what composing's note on it says),
 //! and `tips` (root commits whose every ancestor is in `map`, where the next
-//! walk stops). Its parents are the view commits last asked for, so a garbage
-//! collection keeps every view the map names that `main` still reaches; an
-//! entry naming a view since collected is composed again, the same commit.
+//! walk stops). Its parent is the view of the tracker's pin on `main` (each
+//! run composes the pin too), so a garbage collection keeps every view the
+//! map names that `main` still reaches and nothing older; an entry naming a
+//! view since collected is composed again, the same commit.
+//!
+//! **How long.** A store serves any object it holds by id to whoever reads
+//! any repository in it, so a kept view must not outlive what it was kept
+//! for. A tracker leaving a store removes every view there rooted at it or
+//! reading it ([`remove_reading`], with its stored rooted history); each
+//! write checks the tracker's `HEAD` is still in the store, in its ref
+//! transaction; and after every landing the export thread removes every
+//! kept view `main` would not write now, or whose tips `main` no longer
+//! reaches (a purge, a rewind): [`sweep`].
 //!
 //! **By which rule.** Each caller's own, kept apart (`…/checked/<key>` and
 //! `…/trusted/<key>`): an export expands a pin only when its commit is in
@@ -100,20 +110,8 @@ impl<'a> Views<'a> {
         reader: Reader<'a>,
         checked: bool,
     ) -> ApiResult<Self> {
-        let set: BTreeSet<String> = bench
-            .definitions
-            .iter()
-            .filter(|definition| {
-                definition.git
-                    && within(&definition.name, at)
-                    && match reader {
-                        Reader::Target(target) => bench.ships(target, &definition.name),
-                        Reader::Everything => true,
-                    }
-            })
-            .map(|definition| definition.name.clone())
-            .collect();
-        let kept = Kept::open(project, at, set, checked)?;
+        let set = set_of(bench, at, reader);
+        let kept = Kept::open(project, at, set, checked, bench.list.get(at).cloned())?;
         Ok(Self {
             bench,
             at: at.to_owned(),
@@ -141,15 +139,34 @@ impl<'a> Views<'a> {
         Ok(views)
     }
 
+    /// The view commit of `main` (`(ref, root commit)`, its pin) and of each
+    /// of `forks` (an instance's fork's heads, off it), each set at its ref:
+    /// [`Views::of`] then [`Views::beside`] when kept, or one composition of
+    /// them all in the scratch repository when not, so `main`'s history is
+    /// composed once.
+    pub fn with_forks(
+        &mut self,
+        main: (String, String),
+        forks: &[(String, String)],
+    ) -> ApiResult<(Option<String>, Vec<Option<String>>)> {
+        if self.kept.is_none() {
+            let mut tips = vec![main];
+            tips.extend(forks.iter().cloned());
+            let mut views = self.composed(&tips, self.checked)?;
+            let first = views.remove(0);
+            return Ok((first, views));
+        }
+        let onto = main.1.clone();
+        let first = self.of(&[main])?.into_iter().next().flatten();
+        let held = self.beside(forks, &onto)?;
+        Ok((first, held))
+    }
+
     /// The view commit of each `(ref, root commit)` of `tips`, commits of an
     /// instance's fork off `main` at `onto`: composed in the scratch
     /// repository onto the views of `main`, every pin trusted (the fork's
     /// own commits are in no tracker's history here), and not kept.
-    pub fn beside(
-        &mut self,
-        tips: &[(String, String)],
-        onto: &str,
-    ) -> ApiResult<Vec<Option<String>>> {
+    fn beside(&mut self, tips: &[(String, String)], onto: &str) -> ApiResult<Vec<Option<String>>> {
         if tips.is_empty() {
             return Ok(Vec::new());
         }
@@ -311,6 +328,13 @@ struct Kept {
     /// The state commit read, for the compare-and-swap.
     state: Option<String>,
     tips: Vec<String>,
+    /// `at`'s commit on `main`: composed with whatever is asked, and its
+    /// view is what each write keeps alive.
+    pin: Option<String>,
+    /// The tracker's own `HEAD` in the store (its full name) and what it
+    /// names: every write checks it is still there, so a tracker whose move
+    /// to another store lands meanwhile gets nothing kept in the one it left.
+    head: (String, String),
 }
 
 /// What a kept view composed, as read from its state and added to since.
@@ -384,25 +408,22 @@ impl Kept {
         at: &str,
         set: BTreeSet<String>,
         checked: bool,
+        pin: Option<String>,
     ) -> ApiResult<Option<Self>> {
-        if std::env::var("NEWGIT_SERVE_KEPT_VIEWS").is_ok_and(|value| value == "off") {
+        let Some(own) = keepable(project, at, &set) else {
             return Ok(None);
-        }
-        if !set.contains(at) || set.iter().any(|name| project.links.contains_key(name)) {
-            return Ok(None);
-        }
-        let own = project.own(at).store;
-        if !set.iter().all(|name| {
-            let there = project.own(name).store;
-            there == own || there == Store::Public
-        }) {
-            return Ok(None);
-        }
+        };
         let home = project.home();
         let store = own.dir(&home);
-        if !repos::store_exists(&store) {
+        let head_ref = project.own(at).full("HEAD");
+        let named = repos::git(&store, &["symbolic-ref", "--quiet", &head_ref])?;
+        if !named.status.success() {
             return Ok(None);
         }
+        let head = (
+            head_ref,
+            String::from_utf8_lossy(&named.stdout).trim().to_owned(),
+        );
         let public = Store::Public.dir(&home);
         let publics: BTreeSet<String> = if own == Store::Public {
             BTreeSet::new()
@@ -470,6 +491,8 @@ impl Kept {
             },
             state,
             tips,
+            pin,
+            head,
         }))
     }
 
@@ -487,7 +510,7 @@ impl Kept {
         roots: &[String],
     ) -> ApiResult<Option<Vec<Composition>>> {
         let mut missing = Vec::new();
-        for root in roots {
+        for root in roots.iter().chain(&self.pin) {
             if self.map.lookup(root)?.is_none() && !missing.contains(root) {
                 missing.push(root.clone());
             }
@@ -531,7 +554,10 @@ impl Kept {
                     unknown.push(commit.clone());
                 }
             }
-            if stops.is_empty() || self.stands(&walk, &unknown)? {
+            // A root asked for that the walk does not reach is behind a stop
+            // whose own view went (collected since): from the start.
+            let covered = missing.iter().all(|root| walk.contains(root));
+            if stops.is_empty() || (covered && self.stands(&walk, &unknown)?) {
                 break;
             }
         }
@@ -631,12 +657,24 @@ impl Kept {
             }
         }
         tips.truncate(TIPS);
+        // What the write keeps alive: the view of `main`'s pin, which every
+        // view of `main` it composed is behind; what was asked besides only
+        // when the pin is not known.
         let mut parents: Vec<String> = Vec::new();
-        for root in roots {
-            if let Some(found) = self.map.lookup(root)?
-                && !parents.contains(&found.view)
-            {
-                parents.push(found.view);
+        let pinned = match self.pin.clone() {
+            Some(pin) => self.map.lookup(&pin)?,
+            None => None,
+        };
+        match pinned {
+            Some(found) => parents.push(found.view),
+            None => {
+                for root in roots {
+                    if let Some(found) = self.map.lookup(root)?
+                        && !parents.contains(&found.view)
+                    {
+                        parents.push(found.view);
+                    }
+                }
             }
         }
         let objects = &mut self.map.objects;
@@ -672,18 +710,211 @@ impl Kept {
         objects.flush().map_err(core)?;
         let zero = "0".repeat(40);
         let script = format!(
-            "start\nupdate {} {commit} {}\nprepare\ncommit\n",
+            "start\nupdate {} {commit} {}\nsymref-verify {} {}\nprepare\ncommit\n",
             self.reference,
-            self.state.as_deref().unwrap_or(&zero)
+            self.state.as_deref().unwrap_or(&zero),
+            self.head.0,
+            self.head.1
         );
-        // Lost to another writer: what this composed is used for this run
-        // and not kept; the next composes it again.
-        if repos::run_stdin(&self.store, &["update-ref", "--stdin"], &script)? {
+        // Lost to another writer, or the tracker left this store: what this
+        // composed is used for this run and not kept.
+        if repos::run_stdin(
+            &self.store,
+            &["update-ref", "--no-deref", "--stdin"],
+            &script,
+        )? {
             self.state = Some(commit);
             self.tips = tips;
         }
         Ok(())
     }
+}
+
+/// The store a view of `at` reading `set` may be kept in: `at`'s, when every
+/// tracker `set` reads is this project's own (no link) and in that store or
+/// `public`, and `at`'s own repository is there.
+fn keepable(project: &ProjectContext<'_>, at: &str, set: &BTreeSet<String>) -> Option<Store> {
+    if std::env::var("NEWGIT_SERVE_KEPT_VIEWS").is_ok_and(|value| value == "off") {
+        return None;
+    }
+    if !set.contains(at) || set.iter().any(|name| project.links.contains_key(name)) {
+        return None;
+    }
+    let own = project.own(at).store;
+    let all_here = set.iter().all(|name| {
+        let there = project.own(name).store;
+        there == own || there == Store::Public
+    });
+    (all_here && repos::store_exists(&own.dir(&project.home()))).then_some(own)
+}
+
+/// The trackers `reader` reads of the view rooted at `at`, by `bench`'s
+/// definitions.
+fn set_of(bench: &Workbench, at: &str, reader: Reader<'_>) -> BTreeSet<String> {
+    bench
+        .definitions
+        .iter()
+        .filter(|definition| {
+            definition.git
+                && within(&definition.name, at)
+                && match reader {
+                    Reader::Target(target) => bench.ships(target, &definition.name),
+                    Reader::Everything => true,
+                }
+        })
+        .map(|definition| definition.name.clone())
+        .collect()
+}
+
+/// Every store of `project`'s home.
+fn store_dirs(home: &Utf8Path) -> Vec<Utf8PathBuf> {
+    let mut dirs = Vec::new();
+    let mut stack = vec![home.join("stores")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) else {
+                continue;
+            };
+            if !path.is_dir() {
+                continue;
+            }
+            if path.extension() == Some("git") && repos::store_exists(&path) {
+                dirs.push(path);
+            } else {
+                stack.push(path);
+            }
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+/// Each kept view's ref in the store at `dir`, with its state commit.
+fn kept_refs(dir: &Utf8Path) -> ApiResult<Vec<(String, String)>> {
+    let listed = repos::git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/newgit/views/",
+        ],
+    )?;
+    Ok(String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(reference, object)| (reference.to_owned(), object.to_owned()))
+        .collect())
+}
+
+/// Delete each of `refs` (`(ref, state commit)`) from the store at `dir`,
+/// each only if it is still at that commit.
+fn delete_refs(dir: &Utf8Path, refs: &[(String, String)]) -> ApiResult<()> {
+    for (reference, object) in refs {
+        // One at a time: a ref another writer moved meanwhile is its, and
+        // is judged again by the next sweep.
+        repos::run_stdin(
+            dir,
+            &["update-ref", "--stdin"],
+            &format!("delete {reference} {object}\n"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Remove from the store at `dir`, which `tracker` has left, every kept view
+/// rooted at it or reading it: what such a view reaches was composed for
+/// the store's readers, who may no longer read it. Run where a tracker's
+/// stored rooted history is removed on a move (`Repo::remove_rooted`).
+pub fn remove_reading(dir: &Utf8Path, tracker: &str) -> ApiResult<()> {
+    let mut gone = Vec::new();
+    for (reference, object) in kept_refs(dir)? {
+        let rooted_here = reference
+            .strip_prefix("refs/newgit/views/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(at, _)| at == tracker);
+        let reads = rooted_here || {
+            let set = repos::git(dir, &["cat-file", "blob", &format!("{object}:set")])?;
+            // A state that cannot be read is removed too: fail closed.
+            !set.status.success()
+                || String::from_utf8_lossy(&set.stdout)
+                    .lines()
+                    .any(|name| name == tracker)
+        };
+        if reads {
+            gone.push((reference, object));
+        }
+    }
+    delete_refs(dir, &gone)
+}
+
+/// Remove every kept view of `project`'s that `main` (as `bench` read it)
+/// would not write now: one in a store other than where its tracker is, for
+/// a set or rule no target asks for any more (a tracker no longer shipped,
+/// a `git` flag changed, a target gone), or whose tips are not all behind
+/// its tracker's pin on `main` (a purge or a rewind: what it reaches is no
+/// longer `main`'s). Run after every landing, by the export thread, so
+/// nothing a kept view reached outlives the situation it was kept for by
+/// more than a landing's export pass.
+pub fn sweep(project: &ProjectContext<'_>, bench: &Workbench) -> ApiResult<()> {
+    let home = project.home();
+    // `main`'s pins as they are now, not as `bench` read them: a pull that
+    // extended a view since is judged against what it extended it to.
+    let latest = {
+        let db = project.app.db.lock();
+        crate::db::list_of(&db, &project.key, "main")?
+    }
+    .unwrap_or_else(|| bench.list.clone());
+    let mut wanted: BTreeMap<(Utf8PathBuf, String), String> = BTreeMap::new();
+    for target in bench.targets()? {
+        let at = target.declared_by().to_owned();
+        let Some(pin) = latest.get(&at).or_else(|| bench.list.get(&at)) else {
+            continue;
+        };
+        for (reader, checked) in [
+            (Reader::Target(&target), true),
+            (Reader::Target(&target), false),
+            (Reader::Everything, false),
+        ] {
+            let set = set_of(bench, &at, reader);
+            if let Some(store) = keepable(project, &at, &set) {
+                wanted.insert(
+                    (store.dir(&home), reference(&at, &set, checked)),
+                    pin.clone(),
+                );
+            }
+        }
+    }
+    for dir in store_dirs(&home) {
+        let mut gone = Vec::new();
+        for (reference, object) in kept_refs(&dir)? {
+            let Some(pin) = wanted.get(&(dir.clone(), reference.clone())) else {
+                gone.push((reference, object));
+                continue;
+            };
+            let tips = repos::git(&dir, &["cat-file", "blob", &format!("{object}:tips")])?;
+            let tips: Vec<String> = String::from_utf8_lossy(&tips.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|tip| tip.len() == 40)
+                .map(str::to_owned)
+                .collect();
+            if tips.is_empty() {
+                continue;
+            }
+            let mut args = vec!["rev-list", "-n", "1"];
+            args.extend(tips.iter().map(String::as_str));
+            args.extend(["--not", pin.as_str()]);
+            let beyond = repos::git(&dir, &args)?;
+            if !beyond.status.success() || !beyond.stdout.iter().all(u8::is_ascii_whitespace) {
+                gone.push((reference, object));
+            }
+        }
+        delete_refs(&dir, &gone)?;
+    }
+    Ok(())
 }
 
 fn set_text(set: &BTreeSet<String>) -> String {

@@ -687,19 +687,16 @@ impl Landing<'_> {
             Reader::Target(self.target),
             false,
         )?;
-        let exported = views
-            .of(&[("refs/mirrors/view/target".to_owned(), pin.clone())])?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| HttpError::new(409, format!("`{}` composes to nothing", self.at)))?;
         let mut tips = Vec::new();
         for (at, holder) in holders.iter().enumerate() {
             for (n, head) in holder.heads.iter().enumerate() {
                 tips.push((format!("refs/mirrors/view/held/{at}/{n}"), head.clone()));
             }
         }
-        let held = views.beside(&tips, &pin)?;
+        let (exported, held) =
+            views.with_forks(("refs/mirrors/view/target".to_owned(), pin.clone()), &tips)?;
+        let exported = exported
+            .ok_or_else(|| HttpError::new(409, format!("`{}` composes to nothing", self.at)))?;
 
         // Only now the mirror, offered only the view's commits as ours.
         self.fetch.ok(
