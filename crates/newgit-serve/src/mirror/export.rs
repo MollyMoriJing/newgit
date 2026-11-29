@@ -66,7 +66,7 @@ pub fn step_all(app: &App, landed: &BTreeMap<String, u64>) {
             // Nothing is exported, but its pulls keep views: they are swept
             // after its landings all the same.
             if landed.contains_key(home) {
-                swept(home, || super::views::sweep_home(app, home));
+                swept(home, || super::views::sweep_home(app, home, None));
             }
             continue;
         }
@@ -153,7 +153,7 @@ fn export_home(app: &App, home: &str) -> ApiResult<()> {
     };
     let bench = Workbench::open(&project, None, list)?;
     // A sweep that fails says so and fails no export.
-    swept(home, || super::views::sweep(&project, &bench));
+    swept(home, || super::views::sweep(&project, &bench, None));
     let targets: Vec<ExportTarget> = bench
         .targets()?
         .into_iter()

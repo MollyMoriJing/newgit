@@ -103,6 +103,10 @@ impl Maintenance {
 pub struct Collected {
     pub stores: usize,
     pub landings_removed: usize,
+    /// Each store whose kept mirror views could not be swept before it was
+    /// collected, and why: every one there was removed instead, and the
+    /// collection went on.
+    pub unswept: Vec<String>,
 }
 
 /// Start the background thread, unless [`every`] says none: its first pass
@@ -146,6 +150,9 @@ pub fn run(app: &App) -> Pass {
             Ok(collected) => {
                 pass.stores += collected.stores;
                 pass.landings_removed += collected.landings_removed;
+                if !collected.unswept.is_empty() {
+                    pass.failed.insert(home, collected.unswept.join("; "));
+                }
             }
             Err(error) => {
                 eprintln!(
@@ -198,15 +205,36 @@ pub fn collect_home_within(app: &App, home: &str, grace: Duration) -> ApiResult<
         let _composing = compose.blocking_lock();
         // For the test that lands while a home is collected.
         app.log.wait_while("hold-home-collect");
-        // Before anything is collected, every kept mirror view `main` would
-        // not write now goes (`mirror::views::sweep`), whatever the mirror
-        // configuration: under the hold, no pin moves meanwhile. One that
-        // cannot be judged goes too (`sweep_home`).
-        if let Err(error) = crate::mirror::views::sweep_home(app, home) {
-            eprintln!(
-                "newgit serve: sweeping {home}'s kept mirror views: {} (every one removed)",
-                error.cause()
+        // Before anything is collected, every kept mirror view here that
+        // `main` would not write now goes (`mirror::views::sweep`), whatever
+        // the mirror configuration: under the hold, no pin moves meanwhile.
+        // One that cannot be judged goes too, a panic judging it included:
+        // the collection, and the homes after it, go on, and the pass says
+        // so (`/v1/serve/status`).
+        let swept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::mirror::views::sweep_home(app, home, Some(&store))
+        }));
+        let unswept = match swept {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.cause().to_owned()),
+            Err(panic) => {
+                let removed = crate::mirror::views::remove_all(&dir, Some(&store));
+                Some(format!(
+                    "it panicked: {}{}",
+                    crate::mirror::panic_text(&*panic),
+                    match removed {
+                        Ok(()) => String::new(),
+                        Err(error) => format!(", and removing them failed: {}", error.cause()),
+                    }
+                ))
+            }
+        };
+        if let Some(why) = unswept {
+            let said = format!(
+                "sweeping the kept mirror views of {store}: {why} (every one there removed)"
             );
+            eprintln!("newgit serve: {home}: {said}");
+            collected.unswept.push(said);
         }
         // Read under the hold: a tracker's move, which points its landings
         // at its new store, is a landing.

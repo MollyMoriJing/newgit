@@ -298,9 +298,11 @@ fn a_pull_that_read_main_before_a_purge_does_not_keep_the_purged_line() {
     // never landed is asked.
     let probe = "1".repeat(40);
     assert!(
-        done["ended"].as_array().into_iter().flatten().all(|ended| {
-            ended["commit"] != probe.as_str() || ended["outcome"] == "refused"
-        }),
+        done["ended"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|ended| { ended["commit"] != probe.as_str() || ended["outcome"] == "refused" }),
         "{done}"
     );
     assert!(

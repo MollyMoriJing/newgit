@@ -867,7 +867,12 @@ Resolved loudly; each is reversible.
       the write and removes what it wrote when its pin is no longer behind
       `main`'s, so a pull that read `main` before a purge cannot keep the
       purged line past it. A home whose `main` or definitions cannot be
-      read has every kept view removed: they are a cache. What only a
+      read has every kept view removed: they are a cache. The collection
+      sweeps each store just before it collects it, judging only that
+      store's kept views (a store with none opens nothing); a sweep that
+      fails or panics removes that store's kept views instead, and the
+      collection, and the homes after it, go on, with the failure in the
+      pass's `failed` (`/v1/serve/status`). What only a
       removed view reached goes at that collection
       (`serve_mirror_kept_views_lifetime.rs`, `serve_mirror_kept_views_gc.rs`). The
       first run after this composes the whole history once (t3code: 9 s);

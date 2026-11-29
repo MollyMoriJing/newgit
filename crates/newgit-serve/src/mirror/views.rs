@@ -915,15 +915,20 @@ pub fn remove_reading(dir: &Utf8Path, tracker: &str) -> ApiResult<()> {
 /// its tracker's pin on `main` (a purge or a rewind: what it reaches is no
 /// longer `main`'s). Run after every landing, by the export thread, so
 /// nothing a kept view reached outlives the situation it was kept for by
-/// more than a landing's export pass.
-pub fn sweep(project: &ProjectContext<'_>, bench: &Workbench) -> ApiResult<()> {
+/// more than a landing's export pass; and before each store is collected,
+/// for that store alone (`only`).
+pub fn sweep(
+    project: &ProjectContext<'_>,
+    bench: &Workbench,
+    only: Option<&Utf8Path>,
+) -> ApiResult<()> {
     let home = project.home();
     // Every kept view and its tips first, `main` after: a pull that wrote a
     // view after this listing reads `main` itself after its write
     // ([`Views::recheck`]), and one that wrote before it is judged against
     // a `main` read later than its own.
     let mut found: Vec<(Utf8PathBuf, String, String, Vec<String>)> = Vec::new();
-    for dir in store_dirs(&home) {
+    for dir in stores_of(&home, only) {
         for (reference, object) in kept_refs(&dir)? {
             let tips = repos::git(&dir, &["cat-file", "blob", &format!("{object}:tips")])?;
             let tips: Vec<String> = String::from_utf8_lossy(&tips.stdout)
@@ -991,14 +996,25 @@ pub fn sweep(project: &ProjectContext<'_>, bench: &Workbench) -> ApiResult<()> {
     Ok(())
 }
 
-/// [`sweep`] for `home`, opened here; or, when that cannot be done (its
-/// `main` cannot be read, its definitions do not resolve), every kept view
-/// of it removed: they are a cache, and what cannot be judged is not kept.
-pub fn sweep_home(app: &crate::App, home: &str) -> ApiResult<()> {
+/// [`sweep`] for `home` (its store `only`, or all of them), opened here;
+/// or, when that cannot be done (its `main` cannot be read, its
+/// definitions do not resolve), every kept view there removed: they are a
+/// cache, and what cannot be judged is not kept. Nothing is opened when
+/// there is no kept view to judge.
+pub fn sweep_home(app: &crate::App, home: &str, only: Option<&Utf8Path>) -> ApiResult<()> {
+    // For the test that a panic here stops no collection.
+    app.log.panic_at("sweep-panic");
     let Some(id) = crate::names::parse_project_key(home) else {
         return Ok(());
     };
     let dir = id.dir(&app.config.data);
+    let mut any = false;
+    for store in stores_of(&dir, only) {
+        any |= !kept_refs(&store)?.is_empty();
+    }
+    if !any {
+        return Ok(());
+    }
     let judged = (|| -> ApiResult<bool> {
         let (project, list) = {
             let db = app.db.lock();
@@ -1013,25 +1029,34 @@ pub fn sweep_home(app: &crate::App, home: &str) -> ApiResult<()> {
             (project, list)
         };
         let bench = Workbench::open(&project, None, list)?;
-        sweep(&project, &bench)?;
+        sweep(&project, &bench, only)?;
         Ok(true)
     })();
     match judged {
         Ok(true) => Ok(()),
-        Ok(false) => remove_all(&dir),
+        Ok(false) => remove_all(&dir, only),
         Err(error) => {
-            remove_all(&dir)?;
+            remove_all(&dir, only)?;
             Err(error)
         }
     }
 }
 
-/// Every kept view in every store of the home at `dir`, removed.
-pub fn remove_all(dir: &Utf8Path) -> ApiResult<()> {
-    for store in store_dirs(dir) {
+/// Every kept view in the home at `dir` (its store `only`, or every one),
+/// removed.
+pub fn remove_all(dir: &Utf8Path, only: Option<&Utf8Path>) -> ApiResult<()> {
+    for store in stores_of(dir, only) {
         delete_refs(&store, &kept_refs(&store)?)?;
     }
     Ok(())
+}
+
+/// The stores of the home at `dir` a sweep visits: `only`, or every one.
+fn stores_of(dir: &Utf8Path, only: Option<&Utf8Path>) -> Vec<Utf8PathBuf> {
+    match only {
+        Some(store) => vec![store.to_owned()],
+        None => store_dirs(dir),
+    }
 }
 
 fn set_text(set: &BTreeSet<String>) -> String {
