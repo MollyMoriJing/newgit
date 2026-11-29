@@ -879,7 +879,12 @@ itself (`SCAN_RULES`, raised with any change to what a walk refuses). Only
 walks named plainly are recorded: full commit ids and `refs/…` names, since
 rev syntax (`X^!`, `A..B`) can leave history out without `--not`. Each
 commit in the walk's output is marked by two empty fields, which no path
-can produce, so no file's name can pass for a commit that passed. A later
+can produce, so no file's name can pass for a commit that passed. Nothing in
+the developer's configuration changes what the walk lists: merges are diffed
+against each parent whatever `log.diffMerges` says (`off` would print nothing
+for a merge), signatures, color, external diffs and textconv are off, and the
+arguments end with `--`, so a ref that names nothing is an error rather than a
+path that narrows the walk to one file. A later
 walk with the same key leaves those heads out, so it judges only commits no
 passed walk has: anything it reaches is either walked or behind a head whose
 whole history passed under the same rules. A changed key is a whole walk; a

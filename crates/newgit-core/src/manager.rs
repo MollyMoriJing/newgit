@@ -5501,24 +5501,28 @@ impl BranchManager {
     /// commit for every view commit, moving its pins when the work was in a
     /// child, so it counts only when its own files changed.
     ///
-    /// A tracker the instance dropped is untouched while its branch is no
-    /// further than the pin in the root commit the instance was spawned on:
-    /// its workspace has none of its files, so that is all its branch can
-    /// be. That pin can be ahead of this machine's `main` of the tracker
-    /// (root's `main` moved it on the remote, a mirror pull), which read as
-    /// work and exported a branch of nothing to its target (#495). Past that
-    /// pin it is work the instance did before dropping it (commit, then
-    /// checkpoint, then `tracker drop`), and it is judged as any other
-    /// tracker's, so that work still reaches its mirrors. For the same reason,
-    /// a branch the remote's `main` already has is not work either.
+    /// A tracker the instance dropped is untouched while its branch is
+    /// something root's `main` already pins, here or on the remote as last
+    /// fetched, or the root commit the instance was spawned on pins: its
+    /// workspace has none of its files, so a pin it was given is all its
+    /// branch can be. Pins only move forward on `main`, so whatever pin the
+    /// instance got from `main` (at spawn, from any base, or by a `git pull`
+    /// since) is at or behind `main`'s; the spawn's own base covers a
+    /// `--from` branch `main` has not merged. That pin can be ahead of this
+    /// machine's `main` of the tracker (root's `main` moved it on the remote,
+    /// a mirror pull), which read as work and exported a branch of nothing to
+    /// its target (#495). Past every such pin it is work the instance did
+    /// before dropping it (commit, then checkpoint, then `tracker drop`), and
+    /// it is judged as any other tracker's, so that work still reaches its
+    /// mirrors. For the same reason, a branch the remote's `main` already has
+    /// is not work either.
     fn touched_trackers(&self, branch: &BranchInstance) -> Vec<String> {
         let instance = format!("instances/{}", branch.slug);
         let definitions = self.carved_definitions();
-        let mut base_pins: Option<Option<(crate::objects::Objects, String)>> = None;
-        // Every tip, `main` and remote `main` in one read: most trackers an
-        // instance binds it never touched, and those are answered by the
-        // ids alone (#325).
-        let names: Vec<String> = definitions
+        // Every tip, `main` and remote `main` in one read, root's among them:
+        // most trackers an instance binds it never touched, and those are
+        // answered by the ids alone (#325).
+        let mut names: Vec<String> = definitions
             .iter()
             .flat_map(|definition| {
                 [
@@ -5528,6 +5532,10 @@ impl BranchManager {
                 ]
             })
             .collect();
+        names.extend([
+            local_tracker_ref(&self.root.name, "main"),
+            remote_tracker_main(&self.root.name),
+        ]);
         let resolved = self.source.ref_revs(&names).ok();
         let rev = |name: &str| match &resolved {
             Some(resolved) => resolved
@@ -5536,19 +5544,63 @@ impl BranchManager {
                 .ok_or_else(|| NewgitError::Unsupported(format!("no ref `{name}`"))),
             None => self.source.rev_parse(name),
         };
+        let remote_main = |tracker: &str| {
+            if self.remote.is_none() || remote_mains_hidden() {
+                return None;
+            }
+            rev(&remote_tracker_main(tracker)).ok()
+        };
+        // The root commits whose pins a dropped tracker may be at, read once
+        // and only when one is asked about.
+        let mut pinning: Option<Option<(crate::objects::Objects, Vec<String>)>> = None;
+        let mut spawned_on: Option<Option<String>> = None;
         definitions
             .into_iter()
             .filter(|definition| {
                 let Ok(tip) = rev(&local_tracker_ref(&definition.name, &instance)) else {
                     return false;
                 };
+                // In front of the memo, whose key holds no root commit.
                 if branch.dropped.contains(&definition.name) {
-                    let base = base_pins.get_or_insert_with(|| self.base_root(branch));
-                    if let Some((objects, root)) = base
-                        && let Some(pin) = pin_of(objects, root, &definition.name)
-                        && (pin == tip || self.source.is_ancestor(&tip, &pin).unwrap_or(false))
-                    {
-                        return false;
+                    let roots = pinning.get_or_insert_with(|| {
+                        let project = self.store.paths().project_root.clone();
+                        let objects = crate::objects::Objects::open(&project).ok()?;
+                        let mut roots: Vec<String> = Vec::new();
+                        let candidates = [
+                            rev(&local_tracker_ref(&self.root.name, "main")).ok(),
+                            remote_main(&self.root.name),
+                        ];
+                        for root in candidates.into_iter().flatten() {
+                            if !roots.contains(&root) {
+                                roots.push(root);
+                            }
+                        }
+                        Some((objects, roots))
+                    });
+                    if let Some((objects, roots)) = roots {
+                        let at_or_behind = |pin: &String| {
+                            *pin == tip || self.source.is_ancestor(&tip, pin).unwrap_or(false)
+                        };
+                        let pins: Vec<String> = roots
+                            .iter()
+                            .filter_map(|root| {
+                                crate::compose::pin_at(objects, root, &definition.name)
+                            })
+                            .collect();
+                        if pins.iter().any(at_or_behind) {
+                            return false;
+                        }
+                        // The base, which `--from` a branch `main` has not
+                        // merged can pin past `main`: read only when `main`
+                        // does not answer.
+                        let base = spawned_on.get_or_insert_with(|| self.base_root(branch));
+                        if let Some(base) = base
+                            && let Some(pin) =
+                                crate::compose::pin_at(objects, base, &definition.name)
+                            && at_or_behind(&pin)
+                        {
+                            return false;
+                        }
                     }
                 }
                 let Ok(main) = rev(&local_tracker_ref(&definition.name, "main")) else {
@@ -5557,11 +5609,7 @@ impl BranchManager {
                 if tip == main {
                     return false;
                 }
-                let remote = if self.remote.is_some() {
-                    rev(&remote_tracker_main(&definition.name)).ok()
-                } else {
-                    None
-                };
+                let remote = remote_main(&definition.name);
                 let key = (
                     definition.name.clone(),
                     tip.clone(),
@@ -5587,19 +5635,15 @@ impl BranchManager {
             .collect()
     }
 
-    /// The root commit `branch` was spawned on (its base view's, by the
-    /// note composing it left), with the objects to read its pins from.
-    /// `None` when it cannot be told: an instance adopting a branch that
-    /// already existed has no base.
-    fn base_root(&self, branch: &BranchInstance) -> Option<(crate::objects::Objects, String)> {
+    /// The root commit `branch` was spawned on: its base view's, by the note
+    /// composing it left. `None` when it cannot be told: an instance on a
+    /// branch that already existed, or spawned `--from` a commit, has no
+    /// base.
+    fn base_root(&self, branch: &BranchInstance) -> Option<String> {
         let base = branch.base_rev.as_deref()?;
         let project = self.store.paths().project_root.clone();
         let (tracker, root) = crate::compose::read_root(&project, base).ok()??;
-        if tracker != self.root.name {
-            return None;
-        }
-        let objects = crate::objects::Objects::open(&project).ok()?;
-        Some((objects, root))
+        (tracker == self.root.name).then_some(root)
     }
 
     /// Whether `tip`, a tracker's instance branch, has work its `main`
@@ -17820,15 +17864,12 @@ struct OriginSpellings {
     urls: BTreeMap<String, Option<String>>,
 }
 
-/// The commit root commit `root` pins tracker `id` at, through each
-/// tracker it is mounted inside (`t3code__repos` is `repos` in t3code's pin).
-fn pin_of(objects: &mut crate::objects::Objects, root: &str, id: &str) -> Option<String> {
-    let mut commit = root.to_owned();
-    for name in id.split(crate::tracker::ID_SEPARATOR) {
-        let tree = objects.commit(&commit).ok()?.tree;
-        commit = crate::compose::pins_in(objects, &tree).ok()?.remove(name)?;
-    }
-    Some(commit)
+/// Whether the remote's `main` of every tracker is to be taken as not
+/// fetched: a debug build's test hook (`NEWGIT_TEST_NO_REMOTE_MAIN`), so a
+/// test reaches what decides when that ref is missing, stale, or across a
+/// shallow cut. Never in a release build.
+fn remote_mains_hidden() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("NEWGIT_TEST_NO_REMOTE_MAIN").is_some()
 }
 
 /// Where the remote's `main` of `tracker` is, as last fetched.

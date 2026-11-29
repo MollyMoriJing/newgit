@@ -177,6 +177,18 @@ pub fn pins_in(objects: &mut Objects, tree: &str) -> Result<BTreeMap<String, Str
         .collect())
 }
 
+/// The commit root commit `root` pins tracker `id` at, through each tracker
+/// it is mounted inside: `t3code__repos` is `repos` in the commit `t3code`'s
+/// pin names, not a pin of root's own. `None` where any of them pins nothing.
+pub fn pin_at(objects: &mut Objects, root: &str, id: &str) -> Option<String> {
+    let mut commit = root.to_owned();
+    for name in id.split(crate::tracker::ID_SEPARATOR) {
+        let tree = objects.commit(&commit).ok()?.tree;
+        commit = pins_in(objects, &tree).ok()?.remove(name)?;
+    }
+    Some(commit)
+}
+
 /// The tree holding the definitions of what `tree` mounts: its own
 /// `.newgit/trackers/` before `access` is carved, or the root of the pinned
 /// child that is mounted there (`access`, which says so in its own
@@ -2677,19 +2689,7 @@ fn find_outside_git_walk(
     mount: Option<&Utf8Path>,
     merges: &str,
 ) -> Result<Option<(String, String, String)>> {
-    // `--root`: a root commit's paths are listed whatever `log.showRoot`
-    // the developer's config sets.
-    let mut args = vec![
-        "log",
-        "--root",
-        merges,
-        "--no-renames",
-        "--name-only",
-        "--diff-filter=d",
-        "-z",
-        LOG_FORMAT,
-    ];
-    args.extend_from_slice(rev_list);
+    let args = outgoing_walk(merges, rev_list, &[]);
     let output = run(
         crate::git::command()
             .arg("-C")
@@ -2712,6 +2712,48 @@ fn find_outside_git_walk(
         }
     }
     Ok(None)
+}
+
+/// The `git log` (its arguments after `git -C <repo>`) of every walk of
+/// outgoing commits here: `rev_list`, each merge diffed as `merges` says
+/// (`-m` against each parent, `-c` combined), and the commits in `passed`
+/// left out. One place, so no walk can drift from the others.
+///
+/// Nothing in the developer's configuration may change what it lists:
+/// - `log.diffMerges=off` (or `none`) has `-m` print nothing for a merge,
+///   so a merge adding a secret of its own would pass, and be recorded as
+///   passed. Pinned to `separate`, what `-m` means; a Git that predates the
+///   key ignores it.
+/// - `log.showSignature` prints a signature's status before its commit.
+/// - Color, an external diff, and textconv do not belong in a list of names.
+/// - `--root`: a root commit's paths are listed whatever `log.showRoot` says.
+/// - It ends with `--`, so every argument is a revision: one that names
+///   nothing (a ref since deleted) is an error, never a path that limits
+///   the walk to one file.
+fn outgoing_walk<'a>(merges: &'a str, rev_list: &[&'a str], passed: &'a [String]) -> Vec<&'a str> {
+    let mut args = vec![
+        "-c",
+        "log.diffMerges=separate",
+        "log",
+        "--no-show-signature",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--root",
+        merges,
+        "--no-renames",
+        "--name-only",
+        "--diff-filter=d",
+        "-z",
+        LOG_FORMAT,
+    ];
+    args.extend_from_slice(rev_list);
+    if !passed.is_empty() && !rev_list.contains(&"--not") {
+        args.push("--not");
+    }
+    args.extend(passed.iter().map(String::as_str));
+    args.push("--");
+    args
 }
 
 /// How the walks of outgoing commits here have `git log` mark each commit:
@@ -2794,7 +2836,7 @@ fn is_commit_id(text: &str) -> bool {
 /// record of passed walks ([`crate::scanned`]). Raise it with any change to
 /// the verdict: what a walk lists, how its output is read, or what a path
 /// is judged by. A record made under older rules then stands for nothing.
-pub const SCAN_RULES: u32 = 2;
+pub const SCAN_RULES: u32 = 3;
 
 /// What [`scan_outgoing`] found: the first commit, in `git log` order, to
 /// add or change a path held encrypted here, and the first to add or change
@@ -2834,21 +2876,7 @@ pub fn scan_outgoing(
     // The heads of what was walked are the commits no other walked commit
     // names as a parent ([`LOG_FORMAT`] carries the parents).
     let walk = |passed: &[String]| {
-        let mut args = vec![
-            "log",
-            "--root",
-            "-m",
-            "--no-renames",
-            "--name-only",
-            "--diff-filter=d",
-            "-z",
-            LOG_FORMAT,
-        ];
-        args.extend_from_slice(rev_list);
-        if !passed.is_empty() && !rev_list.contains(&"--not") {
-            args.push("--not");
-        }
-        args.extend(passed.iter().map(String::as_str));
+        let args = outgoing_walk("-m", rev_list, passed);
         run(
             crate::git::command()
                 .arg("-C")
@@ -2859,10 +2887,14 @@ pub fn scan_outgoing(
             None,
         )
     };
+    // A recorded head the repo no longer has fails the walk: walked whole,
+    // and the record forgotten, when that is why. A revision of the caller's
+    // that names nothing fails either way, and leaves the record as it is.
     let output = match walk(&passed) {
         Err(_) if !passed.is_empty() => {
+            let output = walk(&[])?;
             crate::scanned::forget(repo);
-            walk(&[])?
+            output
         }
         output => output?,
     };
