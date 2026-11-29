@@ -503,3 +503,80 @@ fn without_a_newgit_remote_a_dropped_tracker_main_pins_is_not_work() {
     );
     assert!(!stderr.contains("`app`"), "{stderr}");
 }
+
+/// A target ships `docs`, and `feature-a`'s work there goes to it. Then
+/// `docs` is withdrawn from the target and the instance pulls that in, so
+/// its work no longer routes there and only newgit's record keeps the target
+/// in the push. The branch there was composed for another set of trackers:
+/// every commit of it would change, so the push says to use `--force`,
+/// whether the compose note or composing decides. It never skips it in
+/// silence, which would leave the withdrawn work in a pull request there.
+fn withdrawn_tracker(no_note: bool) {
+    let (_guard, temp) = tempdir();
+    let fixture = setup(&temp);
+    std::fs::create_dir_all(fixture.store.join("docs")).expect("mkdir");
+    std::fs::write(fixture.store.join("docs/guide.md"), "guide v1\n").expect("write");
+    git(&fixture.store, &["add", "-A"]);
+    git(&fixture.store, &["commit", "-q", "-m", "docs"]);
+    fixture.ok(
+        &fixture.store,
+        &["tracker", "create", "docs", "--git", "--path", "docs"],
+    );
+    let code = bare(&fixture, "code");
+    set_export(
+        &fixture.store,
+        "root",
+        Some(&export_to(&code, "code", "branches = true")),
+    );
+    set_export(&fixture.store, "access", Some("\"inherit\""));
+    git(&fixture.store, &["add", "-A"]);
+    git(&fixture.store, &["commit", "-q", "-m", "export target"]);
+    fixture.ok(&fixture.store, &["merge", "main"]);
+
+    fixture.ok(&fixture.store, &["spawn", "feature-a"]);
+    let workspace = workspace_of(&fixture, "feature-a");
+    commit(&workspace, "docs/guide.md", "guide from feature-a\n");
+    let stderr = push(&workspace, "feature-a");
+    assert!(
+        files_at(&code, "feature-a").contains("docs/guide.md"),
+        "{stderr}"
+    );
+    let before = git(&code, &["rev-parse", "feature-a"]);
+
+    // `docs` ships nowhere now; the instance takes that in.
+    set_export(&fixture.store, "docs", None);
+    git(&fixture.store, &["add", "-A"]);
+    git(
+        &fixture.store,
+        &["commit", "-q", "-m", "docs ships nowhere"],
+    );
+    fixture.ok(&fixture.store, &["merge", "main"]);
+    git(
+        &workspace,
+        &["pull", "-q", "--no-rebase", "--no-edit", "origin", "main"],
+    );
+    if no_note {
+        forget_note(&fixture, "code");
+    }
+
+    let stderr = push(&workspace, "feature-a");
+    assert!(
+        stderr.contains("`code`") && stderr.contains("--force"),
+        "the push said nothing about code's branch: {stderr}"
+    );
+    assert_eq!(
+        git(&code, &["rev-parse", "feature-a"]),
+        before,
+        "left as it is until `--force`: {stderr}"
+    );
+}
+
+#[test]
+fn a_withdrawn_tracker_is_not_skipped_in_silence() {
+    withdrawn_tracker(false);
+}
+
+#[test]
+fn a_withdrawn_tracker_is_not_skipped_in_silence_when_composing_decides() {
+    withdrawn_tracker(true);
+}

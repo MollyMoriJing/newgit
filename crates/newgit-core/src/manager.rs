@@ -11460,6 +11460,11 @@ impl BranchManager {
                         && (*recorded == view.tip
                             || self.source.is_ancestor(recorded, &view.tip)?)
                     {
+                        // The very view: composed for today's set, so it is
+                        // noted, and the next push needs no compose to tell.
+                        if *recorded == view.tip {
+                            let _ = self.note_shipped(target, recorded);
+                        }
                         return Ok(None);
                     }
                     let behind = match &recorded {
@@ -11489,6 +11494,8 @@ impl BranchManager {
                         recorded.is_some(),
                     )?;
                     self.source.update_ref(&pushed_ref, &view.tip)?;
+                    // Without it, composing decides next time: never fatal.
+                    let _ = self.note_shipped(target, &view.tip);
                     self.record_branch_export(branch, target, &view.tip, view.tip == head)?;
                     Ok::<_, NewgitError>(Some(BranchExported {
                         replaced,
@@ -11533,8 +11540,11 @@ impl BranchManager {
     /// compose note), which is inside exactly when it is an ancestor of the
     /// root commit `list` has for the target. Composing is deterministic,
     /// one root commit to one view commit, so that is the record being an
-    /// ancestor of the view. None when the record has no note here, or names
-    /// another root: composing decides then.
+    /// ancestor of the view, but only while the target ships the trackers it
+    /// shipped when the record was made ([`Self::note_shipped`]): with
+    /// another set, every commit of the view changes (`refuse_recomposed`).
+    /// None when the record has no note here of either kind, names another
+    /// root, or was composed for another set: composing decides then.
     fn record_inside_view(
         &self,
         target: &ExportTarget,
@@ -11543,12 +11553,75 @@ impl BranchManager {
     ) -> Option<bool> {
         let root_name = target.declared_by();
         let now = list.get(root_name)?;
+        if self.noted_shipped(record)? != self.shipped_set(target) {
+            return None;
+        }
         let project = &self.store.paths().project_root;
         let (noted_by, noted) = crate::compose::read_root(project, record).ok()??;
         if noted_by != root_name {
             return None;
         }
         Some(noted == *now || self.source.is_ancestor(&noted, now).ok()?)
+    }
+
+    /// What `target` ships now, as [`Self::compose_export`] decides it: each
+    /// tracker in Git and why it is or is not shipped, one per line, sorted.
+    fn shipped_set(&self, target: &ExportTarget) -> String {
+        let mut lines: Vec<String> = self
+            .carved_definitions()
+            .iter()
+            .map(|definition| {
+                format!(
+                    "{} {:?}",
+                    definition.name,
+                    export_reason(target, definition)
+                )
+            })
+            .collect();
+        lines.sort();
+        lines.join("\n")
+    }
+
+    /// Note on `record`, an instance's branch as just exported to `target`,
+    /// the set of trackers it was composed for ([`Self::shipped_set`]), so
+    /// [`Self::record_inside_view`] can tell when that set changed.
+    fn note_shipped(&self, target: &ExportTarget, record: &str) -> Result<()> {
+        let project = self.store.paths().project_root.clone();
+        crate::source::run_git_env(
+            &[
+                "-C",
+                project.as_str(),
+                "notes",
+                "--ref",
+                SHIPPED_NOTES_REF,
+                "add",
+                "-f",
+                "-m",
+                &self.shipped_set(target),
+                record,
+            ],
+            &[],
+        )
+        .map(drop)
+    }
+
+    /// The set [`Self::note_shipped`] noted on `record`; None without one.
+    fn noted_shipped(&self, record: &str) -> Option<String> {
+        let project = self.store.paths().project_root.clone();
+        crate::source::run_git_env(
+            &[
+                "-C",
+                project.as_str(),
+                "notes",
+                "--ref",
+                SHIPPED_NOTES_REF,
+                "show",
+                record,
+            ],
+            &[],
+        )
+        .ok()
+        .map(|text| text.trim().to_owned())
     }
 
     /// Record in `branch`'s workspace, as `refs/remotes/<target>/<branch>`,
@@ -17833,6 +17906,10 @@ fn export_ref(target: &str, branch: &str) -> String {
 
 /// What newgit last pushed of instance `slug`'s branch to `target`: written
 /// once the push succeeded, and the only lease a replacement of it takes.
+/// Where [`BranchManager::note_shipped`] notes the tracker set an instance's
+/// branch was exported for.
+const SHIPPED_NOTES_REF: &str = "refs/notes/newgit-export-shipped";
+
 fn pushed_branch_ref(target: &str, slug: &str) -> String {
     export_ref(target, &format!("pushed-branches/{slug}"))
 }
