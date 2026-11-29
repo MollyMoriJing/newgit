@@ -149,11 +149,12 @@ pub(super) fn write_entries(
         let body = serde_json::to_string(entry)
             .map_err(|error| HttpError::internal(format!("an entry as JSON: {error}")))?;
         let message = format!("landing {stamp}\n\n{body}\n");
-        let set = |objects: &mut Objects, tree: &str, path: String, entry: Option<(&[u8], String)>| {
-            objects
-                .set_path(tree, path, entry.map(|(mode, id)| (mode.to_vec(), id)))
-                .map_err(made)
-        };
+        let set =
+            |objects: &mut Objects, tree: &str, path: String, entry: Option<(&[u8], String)>| {
+                objects
+                    .set_path(tree, path, entry.map(|(mode, id)| (mode.to_vec(), id)))
+                    .map_err(made)
+            };
         for (home, change) in &entry.homes {
             if change.removed {
                 tree = set(objects, &tree, home.clone(), None)?;
@@ -163,7 +164,12 @@ pub(super) fn write_entries(
                 tree = set(objects, &tree, home.clone(), None)?;
             }
             let blob = objects.make_blob(change.incarnation.as_bytes());
-            tree = set(objects, &tree, format!("{home}/incarnation"), Some((FILE_MODE, blob)))?;
+            tree = set(
+                objects,
+                &tree,
+                format!("{home}/incarnation"),
+                Some((FILE_MODE, blob)),
+            )?;
             for (branch, list) in &change.branches {
                 tree = set(objects, &tree, format!("{home}/branches/{branch}"), None)?;
                 for (tracker, commit) in list {
@@ -177,7 +183,12 @@ pub(super) fn write_entries(
             }
             for (tracker, step) in &change.stores {
                 let blob = objects.make_blob(step.to.as_bytes());
-                tree = set(objects, &tree, format!("{home}/stores/{tracker}"), Some((FILE_MODE, blob)))?;
+                tree = set(
+                    objects,
+                    &tree,
+                    format!("{home}/stores/{tracker}"),
+                    Some((FILE_MODE, blob)),
+                )?;
             }
         }
         empty |= tree == EMPTY_TREE;

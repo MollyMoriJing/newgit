@@ -10,13 +10,16 @@
   few objects with a full flush each. A merge's pins are read through
   its readers, not one `ls-tree` a tracker. Each repository is read
   through one `git cat-file --batch-command` instead of a `--batch` and a
-  `--batch-check`. A finish's readers serve its attempts while the
-  project's epoch holds. A mirror's pull places its commits in process and
+  `--batch-check`. A mirror's pull places its commits in process and
   shares its readers with the merge it lands. A commit copied into its
-  store gets no landing ref there (nothing collects the store while the
-  merge holds its root, and the merger's own landing ref keeps the
-  commit's history after). The two `objects` uploads of a merge no longer
-  queue on the server's database lock. What is durable when is unchanged:
+  store gets no landing ref there: nothing collects the store while the
+  merge holds its root, `git gc` keeps what any recent object reaches, and
+  every later placement copies again what the store lacks. A mirror's
+  pull checks a commit it copied into a landing whole, and brings the pack
+  when part of its history was collected. The two `objects` uploads of a
+  merge no longer queue on the server's database lock. A finish's readers
+  serve its attempts only while every tracker is in the store it was in.
+  What is durable when is unchanged:
   objects before the log's commit, the log before the stores' refs, refs
   before rows, rows before the answer. `NEWGIT_TRACE=1` on the server says
   where each request's time went.

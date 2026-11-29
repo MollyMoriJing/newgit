@@ -4,8 +4,10 @@
 // them. A fast-forward of two trackers (root, and blog with its pin) is
 // begun and finished by hand against a server whose every Git process is
 // traced (`GIT_TRACE2_EVENT`), and the processes each request started are
-// counted, up to its answer (the stored rooted histories and exports that
-// follow a landing run after it, in the background).
+// counted: begin's whole, and finish's up to its landing being in place
+// (the merger's landing refs dropped and the stored rooted histories
+// extended after it run beside the answer, and when they start is a race
+// the count must not be).
 //
 // On the dogfood project (six trackers, t3code's 31k files), the same
 // change took a merge's server work from 59–60 processes to 38: the landing
@@ -73,6 +75,48 @@ fn length(trace: &Utf8Path) -> usize {
     std::fs::metadata(trace).map_or(0, |meta| meta.len() as usize)
 }
 
+/// Where `trace` ends once the server has started nothing for a while:
+/// what earlier landings set going in the background (stored rooted
+/// histories) is done before a request is counted.
+fn quiet(trace: &Utf8Path) -> usize {
+    let mut last = length(trace);
+    let mut still = 0;
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let now = length(trace);
+        if now == last {
+            still += 1;
+            if still == 6 {
+                return now;
+            }
+        } else {
+            still = 0;
+            last = now;
+        }
+    }
+    panic!("the server never went quiet");
+}
+
+/// What a finish started up to its landing being in place: everything
+/// before the landing log's compare-and-swap, then the stores' ref reads
+/// and transactions that follow it. What starts after (the merger's
+/// landing refs dropped, stored rooted histories extended) runs once the
+/// landing is in, beside the answer, and its timing is not the merge's.
+fn landing_part(started: &[String]) -> Vec<String> {
+    let log = started
+        .iter()
+        .position(|one| one.contains("landing.git update-ref refs/heads/main"))
+        .unwrap_or_else(|| panic!("no move of the landing log:\n{}", started.join("\n")));
+    let mut end = log + 1;
+    while started.get(end).is_some_and(|one| {
+        one.contains("/stores/")
+            && (one.contains("cat-file --batch-check=") || one.ends_with("update-ref --stdin"))
+    }) {
+        end += 1;
+    }
+    started[..end].to_vec()
+}
+
 /// What a request started, said when it is over its ceiling.
 fn within(what: &str, started: &[String], ceiling: usize) {
     assert!(
@@ -128,7 +172,7 @@ fn a_fast_forward_lands_with_few_git_processes() {
 
     // Begin, counted alone; then begun again by hand, which pushes each
     // commit to its landing ref (Git's own receive, not counted).
-    let at_begin = length(&trace);
+    let at_begin = quiet(&trace);
     let bearer = format!("Bearer {token}");
     let (status, begun) = http(
         &server.url,
@@ -142,23 +186,24 @@ fn a_fast_forward_lands_with_few_git_processes() {
     let (status, begun) = begin_by_hand(&server, &token, "main", &base, &list, &sent);
     assert_eq!(status, 200, "{begun}");
 
-    let at_finish = length(&trace);
+    let at_finish = quiet(&trace);
     let moves = serde_json::json!([
         { "tracker": "blog", "branch": "main", "old": base["blog"], "new": blog_commit },
     ]);
     let (status, answer) = finish_by_hand(&server, &token, "main", &base, &list, moves);
-    let finish = started_after(&trace, at_finish);
+    let finish = landing_part(&started_after(&trace, at_finish));
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["merged"], false, "a fast-forward: {answer}");
     assert_eq!(list_of(&server, &token, "main"), list, "it landed");
 
-    // Measured: begin 3 (one reader for each repository it reads), finish
-    // 17 (readers, each store's check and ref transaction, the log's
-    // compare-and-swap, and the landing refs dropped and background work
-    // started as it answers, which may or may not be counted). The
-    // ceilings leave room for that timing, not for a process a tracker.
-    within("begin", &begin, 6);
-    within("finish", &finish, 20);
+    // Measured: begin 3 (one reader for each repository it reads), and
+    // finish 14 up to its landing in place (a reader for each repository,
+    // the first open of a landing asking Git where its objects are, a
+    // store's audience, each store's check, the log's compare-and-swap,
+    // each store's ref read and transaction). The ceilings leave room for
+    // a first open more, not for a process a tracker.
+    within("begin", &begin, 4);
+    within("finish", &finish, 16);
     // The landing log is written in process: no `fast-import`, and so no
     // `unpack-objects` syncing each of its objects with a flush of its own.
     for started in &finish {

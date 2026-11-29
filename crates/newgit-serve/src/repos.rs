@@ -1215,12 +1215,14 @@ impl Repo {
     /// store lacks
     /// is copied in process, synced before this answers, and named by no
     /// ref of the store's: the landing that moves a branch to the commit
-    /// names it, and until then nothing collects the store under it (the
+    /// names it. Until then nothing collects the store under it (the
     /// collection holds the home's root, as a merge does from placing to
-    /// landing) and the landing ref left in the merger's landing keeps it
-    /// otherwise (`gc.recentObjectsHook`). A copy too large for that
-    /// ([`newgit_core::objects::COPY_LIMIT`]) is Git's fetch, at the
-    /// store's landing ref, which the landing deletes.
+    /// landing); after a landing that did not happen, `git gc` keeps what
+    /// any object younger than its grace reaches, so the older objects
+    /// this copy stopped at stay with what it wrote, and a later placement
+    /// copies again whatever the store lacks by then. A copy too large
+    /// for that ([`newgit_core::objects::COPY_LIMIT`]) is Git's fetch, at
+    /// the store's landing ref, which the landing deletes.
     pub fn place(
         &self,
         readers: &mut crate::readers::Readers,
@@ -1277,6 +1279,92 @@ impl Repo {
         }
         Ok(Some((landing, reference)))
     }
+}
+
+/// `commit` brought from the repository at `from` (read through
+/// `from_objects`) into the merge's landing at `landing`, at its landing ref,
+/// with everything it reaches that the branches of the store the landing
+/// borrows from (its alternate refs) do not: what a pack of `commit
+/// ^<not>…` carries, `not` being the commits those branches and the
+/// tracker's old commit name.
+///
+/// Copied in process first ([`Objects::copy_reachable`], every object
+/// synced before any is in place), which stops at whatever object the
+/// landing or its store has, reachable or not. One no ref reaches can be
+/// collected (the landing does not hold its home's root), before the
+/// landing ref names the commit or after a lost attempt drops it, so the
+/// copy alone may leave the commit with part of its history gone, and a
+/// copy asked again finds the commit there and writes nothing. So once the
+/// ref is set (from then on the collection keeps what it reaches through
+/// the store, `gc.recentObjectsHook`), `git rev-list --objects` past the
+/// alternate refs checks that all of it is there, and when it is not, or
+/// the copy is too large to make in process, the pack `commit ^<not>…` is
+/// indexed into the landing (`--fix-thin`), as it always was.
+pub fn bring_into_landing(
+    from: &Utf8Path,
+    from_objects: &mut newgit_core::objects::Objects,
+    readers: &mut crate::readers::Readers,
+    landing: &Utf8Path,
+    commit: &str,
+    not: &[String],
+) -> ApiResult<()> {
+    let copied = {
+        let into = readers.at(landing)?;
+        into.set_durable(true);
+        into.copy_reachable(from_objects, commit)?
+    };
+    let reference = crate::merge::landing_ref(commit);
+    if copied.is_some() {
+        checked(landing, &["update-ref", &reference, commit])?;
+        let whole = git_timed(
+            landing,
+            &[
+                "rev-list",
+                "--objects",
+                "--quiet",
+                commit,
+                "--not",
+                "--alternate-refs",
+            ],
+            None,
+            crate::server_merge::GIT_LIMIT,
+        )?;
+        if whole.status.success() {
+            return Ok(());
+        }
+    }
+    let mut revs = format!("{commit}\n");
+    for commit in not {
+        revs.push_str(&format!("^{commit}\n"));
+    }
+    let pack = git_timed(
+        from,
+        &["pack-objects", "--revs", "--stdout", "-q"],
+        Some(revs.as_bytes()),
+        crate::server_merge::GIT_LIMIT,
+    )?;
+    if !pack.status.success() {
+        return Err(HttpError::internal(format!(
+            "packing {commit}: {}",
+            String::from_utf8_lossy(&pack.stderr).trim()
+        )));
+    }
+    let indexed = git_timed(
+        landing,
+        &["index-pack", "--stdin", "--fix-thin", "--strict"],
+        Some(&pack.stdout),
+        crate::server_merge::GIT_LIMIT,
+    )?;
+    if !indexed.status.success() {
+        return Err(HttpError::internal(format!(
+            "indexing {commit} into {landing}: {}",
+            String::from_utf8_lossy(&indexed.stderr).trim()
+        )));
+    }
+    // What the reader saw of the landing is behind the pack.
+    readers.forget(landing);
+    checked(landing, &["update-ref", &reference, commit])?;
+    Ok(())
 }
 
 /// What [`Repo::copy_to`] copied, for [`Repo::finish_move`].

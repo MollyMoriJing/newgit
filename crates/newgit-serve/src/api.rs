@@ -1052,14 +1052,7 @@ fn project_route(
         return delete_project(&project, db, caller);
     }
     if let ("POST", ["objects", tracker, commit]) = (method, segments.as_slice()) {
-        return crate::merge::receive_objects(
-            &project,
-            db,
-            caller,
-            tracker,
-            commit,
-            &request.body,
-        );
+        return crate::merge::receive_objects(&project, db, caller, tracker, commit, &request.body);
     }
 
     if !project.member {

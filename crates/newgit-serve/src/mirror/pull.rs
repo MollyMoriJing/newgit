@@ -1215,7 +1215,12 @@ impl Landing<'_> {
         // The merge: from the root commit on `main` whose `at` is where the
         // mirror's history left it, to the mirror's commits on it.
         let (base, list, mut made) = if self.at == "root" {
-            let base = merge::index_of(self.project, &mut crate::readers::Readers::new(), &base_own, None)?;
+            let base = merge::index_of(
+                self.project,
+                &mut crate::readers::Readers::new(),
+                &base_own,
+                None,
+            )?;
             let mut list = base.clone();
             for (tracker, commit) in &split.index {
                 list.insert(tracker.clone(), commit.clone());
@@ -1341,7 +1346,12 @@ impl Landing<'_> {
             ))
             .into());
         };
-        let base = merge::index_of(self.project, &mut crate::readers::Readers::new(), &base_root, None)?;
+        let base = merge::index_of(
+            self.project,
+            &mut crate::readers::Readers::new(),
+            &base_root,
+            None,
+        )?;
         let mut list = base.clone();
         for (tracker, commit) in index {
             list.insert(tracker.clone(), commit.clone());
@@ -1392,14 +1402,10 @@ impl Landing<'_> {
     }
 
     /// `commit` and what it adds over `old` (and over its tracker's branches)
-    /// into the pusher's landing for `tracker`: the one place a merge's
-    /// commits wait before the landing puts them in a store. Copied in
-    /// process from `scratch` (a reader of the scratch repository), every
-    /// object synced before any is in place, stopping at what the landing
-    /// has (it borrows the tracker's store, so its branches and `old` are
-    /// there): what a pack of `commit ^old ^<branches>` would carry. A copy
-    /// too large for that ([`newgit_core::objects::COPY_LIMIT`]) is that
-    /// pack.
+    /// into the pusher's landing for `tracker`, at its landing ref: the one
+    /// place a merge's commits wait before the landing puts them in a store
+    /// ([`crate::repos::bring_into_landing`]: copied in process from
+    /// `scratch`, checked whole, or the pack `commit ^old ^<branches>`).
     fn place(
         &self,
         scratch: &mut Objects,
@@ -1409,50 +1415,17 @@ impl Landing<'_> {
         old: Option<&String>,
         made: &mut Made,
     ) -> ApiResult<()> {
-        let landing = self
-            .project
-            .tracker(tracker)
-            .open_landing(&self.pull.pusher)?;
-        let copied = {
-            let into = readers.at(&landing)?;
-            into.set_durable(true);
-            into.copy_reachable(scratch, commit).map_err(core)?
-        };
-        if copied.is_some() {
-            return made.wait(&landing, tracker, commit);
-        }
-        let mut revs = format!("{commit}\n");
-        if let Some(old) = old {
-            revs.push_str(&format!("^{old}\n"));
-        }
-        for (_, head) in self.project.tracker(tracker).list_refs("refs/heads/")? {
-            revs.push_str(&format!("^{head}\n"));
-        }
-        let pack = crate::repos::git_timed(
-            self.dir,
-            &["pack-objects", "--revs", "--stdout", "-q"],
-            Some(revs.as_bytes()),
-            crate::server_merge::GIT_LIMIT,
-        )?;
-        if !pack.status.success() {
-            return Err(HttpError::internal(format!(
-                "packing {commit} for `{tracker}`: {}",
-                String::from_utf8_lossy(&pack.stderr).trim()
-            )));
-        }
-        let indexed = crate::repos::git_timed(
-            &landing,
-            &["index-pack", "--stdin", "--fix-thin", "--strict"],
-            Some(&pack.stdout),
-            crate::server_merge::GIT_LIMIT,
-        )?;
-        if !indexed.status.success() {
-            return Err(HttpError::internal(format!(
-                "indexing {commit} into `{tracker}`'s landing: {}",
-                String::from_utf8_lossy(&indexed.stderr).trim()
-            )));
-        }
-        made.wait(&landing, tracker, commit)
+        let repo = self.project.tracker(tracker);
+        let landing = repo.open_landing(&self.pull.pusher)?;
+        let mut not: Vec<String> = old.into_iter().cloned().collect();
+        not.extend(
+            repo.list_refs("refs/heads/")?
+                .into_iter()
+                .map(|(_, head)| head),
+        );
+        crate::repos::bring_into_landing(self.dir, scratch, readers, &landing, commit, &not)?;
+        made.named(&landing, tracker, commit);
+        Ok(())
     }
 
     /// What a refusal from `merge` means for a pull: the same refusal, with

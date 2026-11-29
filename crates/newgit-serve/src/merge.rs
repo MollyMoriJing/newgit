@@ -241,12 +241,14 @@ fn history_touches(
 ) -> Option<bool> {
     // What the history between commits says never changes: the answer is
     // kept by them, so a merge's begin and each attempt to finish it ask
-    // Git once. Only an answer is kept; "cannot say" is asked again.
-    type Key = (String, String, Vec<String>);
-    static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<Key, bool>>> =
+    // Git once. Only an answer is kept; "cannot say" is asked again. The
+    // approved heads (every head the tracker ever had on the branch, which
+    // grows with each landing) are kept as their SHA-256, so an entry is a
+    // fixed 120 bytes or so however long the history.
+    static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<HistoryKey, bool>>> =
         std::sync::OnceLock::new();
     let known = KNOWN.get_or_init(Default::default);
-    let key = (base.to_owned(), next.to_owned(), approved.to_vec());
+    let key = history_key(base, next, approved);
     if let Some(found) = known
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -264,6 +266,20 @@ fn history_touches(
     }
     known.insert(key, found);
     Some(found)
+}
+
+/// What [`history_touches`] keeps an answer by: the two commits, and the
+/// SHA-256 of the approved heads.
+type HistoryKey = (String, String, [u8; 32]);
+
+fn history_key(base: &str, next: &str, approved: &[String]) -> HistoryKey {
+    use sha2::Digest as _;
+    let mut digest = sha2::Sha256::new();
+    for head in approved {
+        digest.update(head.as_bytes());
+        digest.update(b"\n");
+    }
+    (base.to_owned(), next.to_owned(), digest.finalize().into())
 }
 
 fn history_touches_asked(
@@ -880,7 +896,15 @@ pub fn begin(
     begin: Begin,
     origin: &str,
 ) -> ApiResult<ApiResponse> {
-    begin_reading(project, db, caller, branch, begin, origin, &mut Readers::new())
+    begin_reading(
+        project,
+        db,
+        caller,
+        branch,
+        begin,
+        origin,
+        &mut Readers::new(),
+    )
 }
 
 /// [`begin`], reading through `readers`: a mirror's pull, which goes on to
@@ -953,15 +977,8 @@ pub fn begin_reading(
     steps.mark("checks");
     let reads = gather(project, db, caller, branch, &base, &list)?;
     steps.mark("gather");
-    let Authorized { writes, anchor } = authorize_merge(
-        project,
-        readers,
-        caller,
-        &base,
-        &list,
-        None,
-        &reads,
-    )?;
+    let Authorized { writes, anchor } =
+        authorize_merge(project, readers, caller, &base, &list, None, &reads)?;
     steps.mark("authorize");
     let until = Instant::now() + PENDING;
     project.app.merges.lock().insert(
@@ -1065,9 +1082,9 @@ pub fn finish_reading(
     let pending_key = key(&project.key, branch, list);
     let pending = project.app.merges.lock().get(&pending_key).cloned();
     let current = db::list_of(&db, &project.key, branch)?;
-    // The epoch its readers are opened under: they serve every attempt
-    // made under the same one (`Reading`).
-    let epoch = db::epoch(&db, &project.key)?;
+    // What its readers are opened under: they serve every attempt made
+    // while it holds (`Opened`).
+    let opened_at = Opened::read(project, &db)?;
     // Everything below until it lands reads Git, which the db lock is not
     // held for: every other request on the server waits on it.
     drop(db);
@@ -1077,15 +1094,10 @@ pub fn finish_reading(
         .wait_while(&format!("hold-finish-by-{}", caller.login));
     // What this finish asks of Git before it merges, read in process.
     let mut reading = match opened {
-        Some(opened)
-            if opened.epoch == epoch && opened.incarnation == project.info.incarnation =>
-        {
-            opened
-        }
+        Some(opened) if opened.keeps(&opened_at) => opened,
         _ => Reading {
             readers: Readers::new(),
-            epoch,
-            incarnation: project.info.incarnation.clone(),
+            at: opened_at,
         },
     };
     let readers = &mut reading.readers;
@@ -1279,19 +1291,52 @@ pub fn finish_reading(
 /// opened under: kept for every attempt while those hold.
 pub struct Reading {
     pub readers: Readers,
+    at: Opened,
+}
+
+/// What a reader relies on not changing while it is kept: the project (its
+/// incarnation), its epoch, and the store every tracker of it, and of each
+/// home it links to, is in. A reader reads its repository's alternates
+/// (the store a landing borrows) when it starts, and a store moves at a
+/// landing that changes the definitions, and also when a landing first
+/// puts a seed tracker on a branch (`ProjectContext::moves`), which bumps
+/// no epoch: so the stores are compared themselves.
+#[derive(Clone, PartialEq, Eq)]
+struct Opened {
     epoch: u64,
     incarnation: String,
+    stores: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Opened {
+    fn read(project: &ProjectContext<'_>, db: &Connection) -> ApiResult<Self> {
+        let mut homes: BTreeSet<&str> = [project.key.as_str()].into();
+        homes.extend(project.links.values().map(|(home, _)| home.as_str()));
+        let mut stores = BTreeMap::new();
+        for home in homes {
+            stores.insert(home.to_owned(), db::tracker_stores(db, home)?);
+        }
+        Ok(Self {
+            epoch: db::epoch(db, &project.key)?,
+            incarnation: project.info.incarnation.clone(),
+            stores,
+        })
+    }
 }
 
 impl Reading {
-    /// Readers for `project` as it is now, its epoch read before any is
-    /// opened.
+    /// Whether these readers may serve a finish's attempt at `now`.
+    fn keeps(&self, now: &Opened) -> bool {
+        self.at == *now
+    }
+
+    /// Readers for `project` as it is now, what they rely on read before
+    /// any is opened.
     pub fn open(project: &ProjectContext<'_>) -> ApiResult<Self> {
         let db = project.app.db.lock();
         Ok(Self {
             readers: Readers::new(),
-            epoch: db::epoch(&db, &project.key)?,
-            incarnation: project.info.incarnation.clone(),
+            at: Opened::read(project, &db)?,
         })
     }
 }
@@ -1425,6 +1470,10 @@ enum Outcome {
 }
 
 impl Attempt<'_> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the attempt, and what it keeps across attempts"
+    )]
     fn run(
         &self,
         at: &ProjectContext<'_>,
@@ -1445,17 +1494,18 @@ impl Attempt<'_> {
         let project = ProjectContext::load(app, &db, self.caller, &at.id)?;
         // One reader per repository for the whole attempt (#445), kept from
         // the finish's checks or the attempt before while the project is the
-        // same one and no landing has moved its epoch since they were
-        // opened: only a landing that changes the definitions moves a store,
-        // and with it what a repository borrows, which its reader read when
-        // it started. The recheck below compares the epoch again, under the
-        // roots' hold.
-        let epoch = db::epoch(&db, &project.key)?;
-        if reading.epoch != epoch || reading.incarnation != project.info.incarnation {
+        // same one, at the same epoch, with every tracker in the store it
+        // was in when they were opened (`Opened`): a store moving changes
+        // what a repository borrows, which its reader read when it started.
+        // A reader opened on the wrong store fails closed (a commit is not
+        // found), never open. The recheck below compares the epoch again,
+        // under the roots' hold.
+        let now_at = Opened::read(&project, &db)?;
+        let epoch = now_at.epoch;
+        if !reading.keeps(&now_at) {
             *reading = Reading {
                 readers: Readers::new(),
-                epoch,
-                incarnation: project.info.incarnation.clone(),
+                at: now_at,
             };
         }
         let readers = &mut reading.readers;
@@ -1620,12 +1670,19 @@ impl Attempt<'_> {
         drop(own);
         // Each landing's own ref, dropped once the hold is and the landing
         // is in, without the merger waiting: a branch in the store names the
-        // commit now. Until then the ref is what keeps the commit's history
-        // from being collected where the store lacks a ref to it (the copy
-        // reuses what the store has; `Repo::place`), so a landing refused
-        // here leaves it for the attempt or the merge after. One a crash
-        // leaves behind is as harmless as it was when the drop came before
-        // the answer.
+        // commit now. A commit placed in its store is named there by no ref
+        // until then, and what keeps its history is not this ref (a lost
+        // attempt's `Made` drops the refs of what it made, and a narrowing
+        // places into a store the landing does not borrow from) but three
+        // things: the store is collected only holding the home's root,
+        // which this merge holds from placing to landing; `git gc` keeps
+        // everything an object younger than the grace reaches, so what was
+        // just placed keeps the older objects the copy stopped at; and every
+        // later attempt or merge places again under a hold of its own,
+        // copying whatever the store lacks then (`Repo::place`). Kept when
+        // the landing is refused all the same, for the attempt or the merge
+        // after. One a crash leaves behind is as harmless as it was when the
+        // drop came before the answer.
         if landed.is_ok() && !placed.is_empty() {
             std::thread::spawn(move || {
                 for (landing, reference) in placed {
@@ -1806,6 +1863,7 @@ struct Prepared {
 ///
 /// So a landing that is refused, or never written down, has made nothing
 /// more readable than it was, and one that is has made all of it.
+#[allow(clippy::too_many_arguments, reason = "each is one thing a landing is")]
 fn prepare(
     project: &ProjectContext<'_>,
     readers: &mut Readers,
@@ -2074,6 +2132,58 @@ mod tests {
             .into(),
             whole: None,
         }
+    }
+
+    #[test]
+    fn a_reader_is_kept_only_while_every_tracker_is_where_it_was() {
+        let opened = super::Opened {
+            epoch: 3,
+            incarnation: "i1".into(),
+            stores: [(
+                "jack/store".to_owned(),
+                [("root".to_owned(), "project-devs".to_owned())].into(),
+            )]
+            .into(),
+        };
+        let reading = super::Reading {
+            readers: super::Readers::new(),
+            at: opened.clone(),
+        };
+        assert!(reading.keeps(&opened));
+        // A seed tracker put on a branch moves store without an epoch.
+        let mut moved = opened.clone();
+        moved
+            .stores
+            .get_mut("jack/store")
+            .expect("home")
+            .insert("lib".into(), "public".into());
+        assert!(!reading.keeps(&moved));
+        let mut bumped = opened.clone();
+        bumped.epoch += 1;
+        assert!(!reading.keeps(&bumped));
+        let mut again = opened;
+        again.incarnation = "i2".into();
+        assert!(!reading.keeps(&again));
+    }
+
+    #[test]
+    fn a_history_answer_is_kept_by_a_fixed_size_key() {
+        let few: Vec<String> = (0..3).map(|n| format!("{n:040}")).collect();
+        let many: Vec<String> = (0..10_000).map(|n| format!("{n:040}")).collect();
+        let (_, _, digest) = super::history_key("a", "b", &many);
+        assert_eq!(digest.len(), 32, "the approved heads kept as a digest");
+        assert_ne!(
+            super::history_key("a", "b", &few),
+            super::history_key("a", "b", &many)
+        );
+        assert_ne!(
+            super::history_key("a", "b", &few[..2]),
+            super::history_key("a", "b", &few)
+        );
+        assert_eq!(
+            super::history_key("a", "b", &few),
+            super::history_key("a", "b", &few.clone())
+        );
     }
 
     #[test]

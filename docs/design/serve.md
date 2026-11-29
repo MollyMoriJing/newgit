@@ -246,11 +246,17 @@ Resolved loudly; each is reversible.
      (`user:a` to `user:b`, a private instance's to the members') writes
      them into neither: they go straight into the new store once the
      landing is written down. A commit copied into its store before is
-     named there by no ref until the landing moves a branch to it: the
-     store is collected only holding the home's root, which the merge
-     holds from placing its commits until it has landed, and the merger's
-     own landing ref, dropped only once the landing is in (after the
-     answer), keeps what the commit reaches otherwise (decision 12). Only
+     named there by no ref until the landing moves a branch to it. Its
+     history is kept by three things, not by the merger's landing ref (a
+     lost attempt drops the refs of what it made, and a narrowing places
+     into a store the landing does not borrow from): the store is
+     collected only holding the home's root, which the merge holds from
+     placing its commits until it has landed (decision 12); `git gc`
+     keeps whatever an object younger than the grace reaches, so the
+     older objects the copy stopped at stay with what it just wrote; and
+     each later attempt or merge places again under a hold of its own,
+     copying what the store lacks by then. The merger's landing ref is
+     dropped once the landing is in, after the answer. Only
      a copy too large to make in process is Git's fetch, at a landing ref
      in the store, which the landing deletes. Nothing moves before that
      point, so a landing refused or never written down has made nothing

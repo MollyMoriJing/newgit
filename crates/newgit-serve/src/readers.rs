@@ -18,9 +18,14 @@
 //!   server makes neither, but in a repository that has either file every
 //!   ancestry question goes to Git. Replace refs need nothing: `cat-file`
 //!   reads the replacement, as `merge-base` does.
-//! - **Scoped to an attempt.** A repository's alternates are read once by
-//!   its `cat-file`, and a store moves only at a landing that changes the
-//!   definitions (an epoch), which an attempt never outlives.
+//! - **Kept while what they borrow holds.** A repository's alternates are
+//!   read once by its `cat-file`, and a store moves at a landing that
+//!   changes the definitions (an epoch) or first puts a seed tracker on a
+//!   branch. A merge's finish keeps its readers across its attempts while
+//!   the project's incarnation, epoch and every tracker's store are as when
+//!   they were opened (`merge::Reading`), and opens new ones otherwise; a
+//!   mirror's pull opens them before placing its commits and finishes with
+//!   them under the same rule.
 
 use std::collections::{HashMap, HashSet};
 
