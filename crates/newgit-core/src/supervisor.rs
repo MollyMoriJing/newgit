@@ -651,6 +651,8 @@ pub fn run_foreground(
     env: &[(String, String)],
     log_path: &Utf8Path,
 ) -> Result<i32> {
+    // It may run any Git: what was read before it is read again after.
+    let _foreign = crate::git::reads::foreign();
     if let Some(parent) = log_path.parent() {
         create_dir_all(parent)?;
     }
@@ -733,6 +735,8 @@ pub fn run_quiet(
     log_path: &Utf8Path,
     input: Input,
 ) -> Result<i32> {
+    // It may run any Git: what was read before it is read again after.
+    let _foreign = crate::git::reads::foreign();
     if let Some(parent) = log_path.parent() {
         create_dir_all(parent)?;
     }
@@ -865,6 +869,8 @@ pub fn run_captured_with(
     log_path: &Utf8Path,
     input: Input,
 ) -> Result<(i32, String)> {
+    // It may run any Git: what was read before it is read again after.
+    let _foreign = crate::git::reads::foreign();
     if let Some(parent) = log_path.parent() {
         create_dir_all(parent)?;
     }

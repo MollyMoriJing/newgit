@@ -849,6 +849,11 @@ fn main() -> Result<()> {
     );
     if defers {
         newgit_core::git::defer_auto_maintenance();
+        // And its reads: one `cat-file` per repository, and a read repeated
+        // with nothing written since answered as before
+        // (`newgit_core::git::reads`). Not for what runs for long either:
+        // what it reads must be read then.
+        newgit_core::git::reads::answer_reads();
     }
     let result = dispatch(cli.command);
     if defers {

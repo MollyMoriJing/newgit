@@ -4096,6 +4096,8 @@ impl BranchManager {
         definition: &ResourceDefinition,
         command: &str,
     ) -> std::result::Result<(), String> {
+        // It may run any Git: what was read before it is read again after.
+        let _foreign = crate::git::reads::foreign();
         let action = crate::resource::ActionSpec {
             command: Some(command.to_owned()),
             workdir: None,
@@ -5597,9 +5599,20 @@ impl BranchManager {
         remote: Option<&str>,
     ) -> bool {
         // Neither way round means nothing across a shallow cut, and
-        // this answer decides where the branch is exported.
-        let mut behind = self.source.is_ancestor(tip, main).unwrap_or(true);
-        if !behind && !self.source.is_ancestor(main, tip).unwrap_or(true) {
+        // this answer decides where the branch is exported. Their merge
+        // base answers both ways round in one ask: `tip` is behind `main`
+        // exactly when it is that base, and `main` behind `tip` when
+        // `main` is.
+        let base = self.source.merge_base(main, tip).ok();
+        let mut behind = match &base {
+            Some(base) => base == tip,
+            None => self.source.is_ancestor(tip, main).unwrap_or(true),
+        };
+        let main_behind = match &base {
+            Some(base) => base == main,
+            None => !behind && self.source.is_ancestor(main, tip).unwrap_or(true),
+        };
+        if !behind && !main_behind {
             if let Err(error) = self.need_history(&definition.name) {
                 eprintln!(
                     "newgit: could not fetch `{}`'s history: {error}",
