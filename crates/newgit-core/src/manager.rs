@@ -5513,10 +5513,7 @@ impl BranchManager {
                     return false;
                 }
                 // This machine's `main` can lag the remote's, which has it.
-                if self.remote.is_some()
-                    && let Ok(remote) = self
-                        .source
-                        .rev_parse(&format!("refs/newgit/remote/{}/main", definition.name))
+                if let Some(remote) = self.remote_main_of(&definition.name)
                     && self.source.is_ancestor(&tip, &remote).unwrap_or(false)
                 {
                     return false;
@@ -5538,34 +5535,59 @@ impl BranchManager {
             .collect()
     }
 
+    /// `tracker`'s `main` on the linked remote, as last fetched here
+    /// (`refs/newgit/remote/<tracker>/main`). None without a remote, and in
+    /// a debug build with `NEWGIT_TEST_NO_REMOTE_MAIN` set: how the tests
+    /// make it miss, as a ref that was never fetched, is stale, or sits
+    /// across a shallow cut would.
+    fn remote_main_of(&self, tracker: &str) -> Option<String> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("NEWGIT_TEST_NO_REMOTE_MAIN").is_some() {
+            return None;
+        }
+        self.remote.as_ref()?;
+        self.source
+            .rev_parse(&format!("refs/newgit/remote/{tracker}/main"))
+            .ok()
+    }
+
     /// Whether `tracker` is one `branch` dropped whose branch, at `tip`, is
-    /// still where the instance started: at (or behind) the tracker's pin in
-    /// the root commit of the instance's base. That is the #495 case, a pin
-    /// ahead of this machine's `main`, with no work of the instance's in it.
-    /// Not every dropped tracker: `tracker drop` keeps the history, and is
-    /// allowed once the work is committed, so a tracker changed and then
-    /// dropped is still work that goes to its target. No network: false
-    /// whenever the base or its root commit cannot be read here.
+    /// something root's `main` already pins: at or behind the tracker's pin
+    /// in root's `main` here, or on the remote as last fetched. Pins only
+    /// move forward on `main`, so whatever pin the instance was given (at
+    /// spawn, from any base, or by a `git pull` of `main` since) is at or
+    /// behind it. That is the #495 case, a pin ahead of this machine's
+    /// `main` of the tracker, with no work of the instance's in it. Not every
+    /// dropped tracker: `tracker drop` keeps the history, and is allowed once
+    /// the work is committed, so a tracker changed and then dropped is still
+    /// work that goes to its target. No network: false when no `main` of root
+    /// here pins it.
     fn dropped_where_it_started(&self, branch: &BranchInstance, tracker: &str, tip: &str) -> bool {
         if !branch.dropped.contains(tracker) {
             return false;
         }
-        let Some(base) = &branch.base_rev else {
-            return false;
-        };
         let project = &self.store.paths().project_root;
-        let Ok(Some((_, root))) = crate::compose::read_root(project, base) else {
-            return false;
-        };
-        let pin = (|| -> Result<Option<String>> {
-            let mut objects = crate::objects::Objects::open(project)?;
-            let tree = objects.commit(&root)?.tree;
-            Ok(crate::compose::pins_in(&mut objects, &tree)?.remove(tracker))
-        })();
-        let Ok(Some(pin)) = pin else {
-            return false;
-        };
-        self.source.is_ancestor(tip, &pin).unwrap_or(false)
+        let roots = [
+            self.source
+                .rev_parse(&local_tracker_ref(&self.root.name, "main"))
+                .ok(),
+            self.remote_main_of(&self.root.name),
+        ];
+        let mut seen = BTreeSet::new();
+        roots
+            .into_iter()
+            .flatten()
+            .filter(|root| seen.insert(root.clone()))
+            .any(|root| {
+                let pin = (|| -> Result<Option<String>> {
+                    let mut objects = crate::objects::Objects::open(project)?;
+                    let tree = objects.commit(&root)?.tree;
+                    Ok(crate::compose::pins_in(&mut objects, &tree)?.remove(tracker))
+                })();
+                pin.ok()
+                    .flatten()
+                    .is_some_and(|pin| self.source.is_ancestor(tip, &pin).unwrap_or(false))
+            })
     }
 
     /// Which `branches = true` targets this instance's work belongs to: the
@@ -11373,7 +11395,7 @@ impl BranchManager {
                 && self
                     .source
                     .rev_parse(&pushed_branch_ref(&target.name, &branch.slug))
-                    .is_ok()
+                    .is_ok_and(|record| self.record_holds_more(target, &record))
             {
                 exporting.push(target);
             }
@@ -11467,6 +11489,20 @@ impl BranchManager {
             let _ = self.point_gh(branch, &targets, routing.resolved);
         }
         exports
+    }
+
+    /// Whether `record`, what newgit last put on `target` as an instance's
+    /// branch, holds something the target's `main` (as this machine last
+    /// exported it, `refs/newgit/exports/<target>/pushed`) lacks: only then
+    /// does a push with no work there still have to move it. A branch that
+    /// is all `main` (merged, or one of nothing from before #495) is left
+    /// as it is, so the instance stops exporting there. Followed whenever
+    /// `main`'s record is missing, which cannot tell.
+    fn record_holds_more(&self, target: &ExportTarget, record: &str) -> bool {
+        let Ok(main) = self.source.rev_parse(&export_ref(&target.name, "pushed")) else {
+            return true;
+        };
+        !self.source.is_ancestor(record, &main).unwrap_or(false)
     }
 
     /// Record in `branch`'s workspace, as `refs/remotes/<target>/<branch>`,

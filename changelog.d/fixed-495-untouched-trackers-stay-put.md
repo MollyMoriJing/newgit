@@ -1,6 +1,7 @@
 - A `git push` exports an instance's branch only to the `branches = true`
-  targets that ship something its work changed (and to any that already
-  hold the branch, so a reset reaches them), and suggests a pull request
+  targets that ship something its work changed (and to any that hold the
+  branch with something their `main` lacks, so a reset reaches them), and
+  suggests a pull request
   only where the work ships; `spawn --from-checkpoint` fetches no tracker it already has
   and keeps its restore's safety checkpoint local
   ([#495](https://github.com/Spheroman/newgit/issues/495)).
@@ -11,7 +12,7 @@
   (281,000 objects) back into the workspace: 6.8–18 s per push. A dropped
   tracker's branch sits wherever the instance's base pinned it, which can be
   ahead of this machine's `main` of it, and that read as work. A dropped
-  tracker still at the pin the instance started from is not work now (one
+  tracker whose branch root's `main` already pins is not work now (one
   changed and then dropped still is), nor is a branch the remote's `main`
   already holds, and a branch whose commits are the workspace's own is recorded
   with a ref move instead of a fetch. Spawning from a checkpoint fetched
