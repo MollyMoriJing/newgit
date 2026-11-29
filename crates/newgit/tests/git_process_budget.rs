@@ -88,6 +88,17 @@ fn check(what: &str, processes: &[Started], ceiling: usize) {
     );
     // Auto-maintenance runs once per repo as the command ends, started by
     // newgit, never by each fetch.
+    let maintenance = processes
+        .iter()
+        .filter(|process| {
+            process.argv.iter().any(|arg| arg == "maintenance")
+                && process.argv.iter().any(|arg| arg == "run")
+        })
+        .count();
+    assert!(
+        maintenance > 0,
+        "{what} fetched, and no auto-maintenance ran at all"
+    );
     let by_sid: std::collections::BTreeMap<&str, &Started> =
         processes.iter().map(|p| (p.sid.as_str(), p)).collect();
     for process in processes {

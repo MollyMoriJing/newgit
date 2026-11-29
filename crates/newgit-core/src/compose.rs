@@ -2677,10 +2677,8 @@ fn find_outside_git_walk(
     mount: Option<&Utf8Path>,
     merges: &str,
 ) -> Result<Option<(String, String, String)>> {
-    // Each commit starts with \x01 — no path holds that byte, so a file
-    // named like a commit id cannot be mistaken for one. `--root`: a root
-    // commit's paths are listed whatever `log.showRoot` the developer's
-    // config sets.
+    // `--root`: a root commit's paths are listed whatever `log.showRoot`
+    // the developer's config sets.
     let mut args = vec![
         "log",
         "--root",
@@ -2689,7 +2687,7 @@ fn find_outside_git_walk(
         "--name-only",
         "--diff-filter=d",
         "-z",
-        "--format=%x01%H",
+        LOG_FORMAT,
     ];
     args.extend_from_slice(rev_list);
     let output = run(
@@ -2702,26 +2700,101 @@ fn find_outside_git_walk(
         None,
     )?;
     let output = String::from_utf8_lossy(&output);
-    let mut commit = String::new();
-    for field in output.split('\0') {
-        let field = field.trim_start_matches('\n');
-        if let Some(id) = field.strip_prefix('\x01') {
-            commit = id.to_owned();
-            continue;
-        }
-        if field.is_empty() {
-            continue;
-        }
-        let field = match mount {
-            Some(mount) if mount.as_str() != "." => format!("{mount}/{field}"),
-            _ => field.to_owned(),
-        };
-        if let Some(owner) = owner_of(all, Utf8Path::new(&field)).filter(|owner| !owner.git) {
-            return Ok(Some((commit, field, owner.name.clone())));
+    for commit in parse_log(&output)? {
+        for path in commit.paths {
+            let path = match mount {
+                Some(mount) if mount.as_str() != "." => format!("{mount}/{path}"),
+                _ => path.to_owned(),
+            };
+            if let Some(owner) = owner_of(all, Utf8Path::new(&path)).filter(|owner| !owner.git) {
+                return Ok(Some((commit.id.to_owned(), path, owner.name.clone())));
+            }
         }
     }
     Ok(None)
 }
+
+/// How the walks of outgoing commits here have `git log` mark each commit:
+/// two NULs, then its id and its parents' ids. Under `-z` a path is never
+/// empty, so two empty fields in a row only ever come before a commit,
+/// whatever bytes a file's name holds: no name can pass for a commit, and
+/// so none can be recorded as one that passed (`crate::scanned`).
+const LOG_FORMAT: &str = "--format=%x00%x00%H %P";
+
+/// One commit of a walk in [`LOG_FORMAT`]: its id, its parents, and the
+/// paths `--name-only` listed for it.
+struct Logged<'a> {
+    id: &'a str,
+    parents: Vec<&'a str>,
+    paths: Vec<&'a str>,
+}
+
+/// The commits of `git log -z --name-only` output in [`LOG_FORMAT`]. Any
+/// output of another shape is an error, never a guess: what is not read
+/// is not judged.
+fn parse_log(output: &str) -> Result<Vec<Logged<'_>>> {
+    let unexpected = |why: &str| NewgitError::SourceCommand {
+        command: "git log".to_owned(),
+        stderr: format!("unexpected output from the outgoing walk: {why}"),
+    };
+    let mut commits: Vec<Logged<'_>> = Vec::new();
+    let mut empty = 0;
+    let mut first_path = false;
+    for field in output.split('\0') {
+        if field.is_empty() {
+            empty += 1;
+            continue;
+        }
+        let after = std::mem::replace(&mut empty, 0);
+        if after >= 2 {
+            let mut ids = field.split(' ').filter(|id| !id.is_empty());
+            let id = ids
+                .next()
+                .ok_or_else(|| unexpected("a commit with no id"))?;
+            let parents: Vec<&str> = ids.collect();
+            if !is_commit_id(id) || !parents.iter().all(|parent| is_commit_id(parent)) {
+                return Err(unexpected("a commit header that is not commit ids"));
+            }
+            commits.push(Logged {
+                id,
+                parents,
+                paths: Vec::new(),
+            });
+            first_path = true;
+            continue;
+        }
+        let first = std::mem::take(&mut first_path);
+        // Between a commit's header and its paths Git puts one newline, or,
+        // for a merge's combined diff (`-c`), one more NUL: that lone empty
+        // field, and only there.
+        if after == 1 && !first {
+            return Err(unexpected("a path after a lone separator"));
+        }
+        let commit = commits
+            .last_mut()
+            .ok_or_else(|| unexpected("a path before any commit"))?;
+        let path = if first && after == 0 {
+            field.strip_prefix('\n').unwrap_or(field)
+        } else {
+            field
+        };
+        if !path.is_empty() {
+            commit.paths.push(path);
+        }
+    }
+    Ok(commits)
+}
+
+/// A full commit id.
+fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The version of what [`scan_outgoing`] refuses, in every key of the
+/// record of passed walks ([`crate::scanned`]). Raise it with any change to
+/// the verdict: what a walk lists, how its output is read, or what a path
+/// is judged by. A record made under older rules then stands for nothing.
+pub const SCAN_RULES: u32 = 2;
 
 /// What [`scan_outgoing`] found: the first commit, in `git log` order, to
 /// add or change a path held encrypted here, and the first to add or change
@@ -2758,8 +2831,8 @@ pub fn scan_outgoing(
         .as_deref()
         .map(|key| crate::scanned::heads(repo, key))
         .unwrap_or_default();
-    // `%P`: the heads of what was walked are the commits no other walked
-    // commit names as a parent.
+    // The heads of what was walked are the commits no other walked commit
+    // names as a parent ([`LOG_FORMAT`] carries the parents).
     let walk = |passed: &[String]| {
         let mut args = vec![
             "log",
@@ -2769,7 +2842,7 @@ pub fn scan_outgoing(
             "--name-only",
             "--diff-filter=d",
             "-z",
-            "--format=%x01%H %P",
+            LOG_FORMAT,
         ];
         args.extend_from_slice(rev_list);
         if !passed.is_empty() && !rev_list.contains(&"--not") {
@@ -2795,42 +2868,37 @@ pub fn scan_outgoing(
     };
     let output = String::from_utf8_lossy(&output);
     let mut found = Outgoing::default();
-    let mut walked: Vec<&str> = Vec::new();
-    let mut parents: HashSet<&str> = HashSet::new();
-    let mut commit = "";
-    for field in output.split('\0') {
-        let field = field.trim_start_matches('\n');
-        if let Some(header) = field.strip_prefix('\x01') {
-            let mut ids = header.split(' ');
-            commit = ids.next().unwrap_or_default();
-            walked.push(commit);
-            parents.extend(ids.filter(|id| !id.is_empty()));
-            continue;
-        }
-        if field.is_empty() {
-            continue;
-        }
-        let field = match mount {
-            Some(mount) if mount.as_str() != "." => format!("{mount}/{field}"),
-            _ => field.to_owned(),
-        };
-        if found.held_sealed.is_none() && !held.is_empty() && held.holds(&field) {
-            found.held_sealed = Some((commit.to_owned(), field.clone()));
-        }
-        if found.outside_git.is_none()
-            && let Some(owner) = owner_of(all, Utf8Path::new(&field)).filter(|owner| !owner.git)
-        {
-            found.outside_git = Some((commit.to_owned(), field, owner.name.clone()));
+    // The verdict: raise `SCAN_RULES` with any change from here down to
+    // what is recorded.
+    let commits = parse_log(&output)?;
+    for commit in &commits {
+        for path in &commit.paths {
+            let path = match mount {
+                Some(mount) if mount.as_str() != "." => format!("{mount}/{path}"),
+                _ => (*path).to_owned(),
+            };
+            if found.held_sealed.is_none() && !held.is_empty() && held.holds(&path) {
+                found.held_sealed = Some((commit.id.to_owned(), path.clone()));
+            }
+            if found.outside_git.is_none()
+                && let Some(owner) = owner_of(all, Utf8Path::new(&path)).filter(|owner| !owner.git)
+            {
+                found.outside_git = Some((commit.id.to_owned(), path, owner.name.clone()));
+            }
         }
     }
     if let Some(key) = key
         && found.held_sealed.is_none()
         && found.outside_git.is_none()
     {
+        let parents: HashSet<&str> = commits
+            .iter()
+            .flat_map(|commit| commit.parents.iter().copied())
+            .collect();
         let mut heads: Vec<String> = Vec::new();
-        for id in walked {
-            if !parents.contains(id) && !heads.iter().any(|head| head == id) {
-                heads.push(id.to_owned());
+        for commit in &commits {
+            if !parents.contains(commit.id) && !heads.iter().any(|head| head == commit.id) {
+                heads.push(commit.id.to_owned());
             }
         }
         crate::scanned::record(repo, &key, &heads);

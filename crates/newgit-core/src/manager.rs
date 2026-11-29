@@ -5501,19 +5501,20 @@ impl BranchManager {
     /// commit for every view commit, moving its pins when the work was in a
     /// child, so it counts only when its own files changed.
     ///
-    /// Never one the instance dropped: its workspace has none of its files,
-    /// so its branch is only ever where the instance's base pinned it. That
-    /// pin can be ahead of this machine's `main` of the tracker (root's
-    /// `main` moved it on the remote, a mirror pull), which read as work and
-    /// exported a branch of nothing to its target (#495). For the same
-    /// reason, a branch the remote's `main` already has is not work either.
+    /// A tracker the instance dropped is untouched while its branch is no
+    /// further than the pin in the root commit the instance was spawned on:
+    /// its workspace has none of its files, so that is all its branch can
+    /// be. That pin can be ahead of this machine's `main` of the tracker
+    /// (root's `main` moved it on the remote, a mirror pull), which read as
+    /// work and exported a branch of nothing to its target (#495). Past that
+    /// pin it is work the instance did before dropping it (commit, then
+    /// checkpoint, then `tracker drop`), and it is judged as any other
+    /// tracker's, so that work still reaches its mirrors. For the same reason,
+    /// a branch the remote's `main` already has is not work either.
     fn touched_trackers(&self, branch: &BranchInstance) -> Vec<String> {
         let instance = format!("instances/{}", branch.slug);
-        let definitions: Vec<TrackerDefinition> = self
-            .carved_definitions()
-            .into_iter()
-            .filter(|definition| !branch.dropped.contains(&definition.name))
-            .collect();
+        let definitions = self.carved_definitions();
+        let mut base_pins: Option<Option<(crate::objects::Objects, String)>> = None;
         // Every tip, `main` and remote `main` in one read: most trackers an
         // instance binds it never touched, and those are answered by the
         // ids alone (#325).
@@ -5541,6 +5542,15 @@ impl BranchManager {
                 let Ok(tip) = rev(&local_tracker_ref(&definition.name, &instance)) else {
                     return false;
                 };
+                if branch.dropped.contains(&definition.name) {
+                    let base = base_pins.get_or_insert_with(|| self.base_root(branch));
+                    if let Some((objects, root)) = base
+                        && let Some(pin) = pin_of(objects, root, &definition.name)
+                        && (pin == tip || self.source.is_ancestor(&tip, &pin).unwrap_or(false))
+                    {
+                        return false;
+                    }
+                }
                 let Ok(main) = rev(&local_tracker_ref(&definition.name, "main")) else {
                     return true;
                 };
@@ -5575,6 +5585,21 @@ impl BranchManager {
             })
             .map(|definition| definition.name)
             .collect()
+    }
+
+    /// The root commit `branch` was spawned on (its base view's, by the
+    /// note composing it left), with the objects to read its pins from.
+    /// `None` when it cannot be told: an instance adopting a branch that
+    /// already existed has no base.
+    fn base_root(&self, branch: &BranchInstance) -> Option<(crate::objects::Objects, String)> {
+        let base = branch.base_rev.as_deref()?;
+        let project = self.store.paths().project_root.clone();
+        let (tracker, root) = crate::compose::read_root(&project, base).ok()??;
+        if tracker != self.root.name {
+            return None;
+        }
+        let objects = crate::objects::Objects::open(&project).ok()?;
+        Some((objects, root))
     }
 
     /// Whether `tip`, a tracker's instance branch, has work its `main`
@@ -17793,6 +17818,17 @@ type TouchedKey = (String, String, String, Option<String>);
 struct OriginSpellings {
     origins: Vec<String>,
     urls: BTreeMap<String, Option<String>>,
+}
+
+/// The commit root commit `root` pins tracker `id` at, through each
+/// tracker it is mounted inside (`t3code__repos` is `repos` in t3code's pin).
+fn pin_of(objects: &mut crate::objects::Objects, root: &str, id: &str) -> Option<String> {
+    let mut commit = root.to_owned();
+    for name in id.split(crate::tracker::ID_SEPARATOR) {
+        let tree = objects.commit(&commit).ok()?.tree;
+        commit = crate::compose::pins_in(objects, &tree).ok()?.remove(name)?;
+    }
+    Some(commit)
 }
 
 /// Where the remote's `main` of `tracker` is, as last fetched.

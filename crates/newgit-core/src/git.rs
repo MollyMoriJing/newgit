@@ -65,7 +65,10 @@ pub fn defer_auto_maintenance() {
 
 /// Note that Git `args` (as given after `git`) may have been one to run
 /// auto-maintenance: a fetch, a commit or a merge, in the repo `-C` or
-/// `--git-dir` names.
+/// `--git-dir` names. Not one that opted out of it (`--no-auto-maintenance`,
+/// or `-c maintenance.auto=false`): a stepped fetch skips it so a repack does
+/// not rewrite `shallow` under the next band (#432), and a pass at the end
+/// would be that repack, after it.
 pub fn note_maintenance(args: &[&str]) {
     if !DEFERRING.load(Ordering::Relaxed) {
         return;
@@ -79,7 +82,12 @@ pub fn note_maintenance(args: &[&str]) {
                 location = vec!["-C".to_owned(), (*dir).to_owned()];
             }
             "-c" => {
-                rest.next();
+                if rest
+                    .next()
+                    .is_some_and(|config| config.eq_ignore_ascii_case("maintenance.auto=false"))
+                {
+                    return;
+                }
             }
             "fetch" | "commit" | "merge" | "pull" => break,
             flag if flag.starts_with("--git-dir=") => location = vec![flag.to_owned()],
@@ -87,7 +95,7 @@ pub fn note_maintenance(args: &[&str]) {
             _ => return,
         }
     }
-    if location.is_empty() {
+    if location.is_empty() || rest.any(|arg| *arg == "--no-auto-maintenance") {
         return;
     }
     if let Ok(mut deferred) = DEFERRED.lock() {
@@ -95,24 +103,92 @@ pub fn note_maintenance(args: &[&str]) {
     }
 }
 
-/// Run the auto-maintenance deferred since [`defer_auto_maintenance`], once
-/// in each repo, detached as Git detaches its own. A repo gone since (a
-/// scratch repo, removed) is passed over.
-pub fn run_deferred_maintenance() {
+/// The `git maintenance` runs [`run_deferred_maintenance`] would start, by
+/// their arguments after `git`, taking what was deferred: one per repo
+/// noted, as that repo's configuration has Git run its own. None where
+/// `maintenance.auto` is false; in the foreground where
+/// `maintenance.autoDetach` (or, unset, `gc.autoDetach`) is false.
+pub fn deferred_maintenance() -> Vec<Vec<String>> {
     let deferred = match DEFERRED.lock() {
         Ok(mut deferred) => std::mem::take(&mut *deferred),
-        Err(_) => return,
+        Err(_) => return Vec::new(),
     };
+    let mut runs = Vec::new();
     for location in deferred {
-        let mut maintenance = Command::new("git");
-        maintenance
-            .env("LC_ALL", "C")
-            .env_remove("LANGUAGE")
+        // Read as the developer's Git reads it: without the
+        // `maintenance.auto=false` newgit's own Git carries.
+        let config = raw()
             .args(&location)
-            .args(["maintenance", "run", "--auto", "--quiet", "--detach"])
+            .args([
+                "config",
+                "--type=bool",
+                "--get-regexp",
+                r"^(maintenance\.auto|maintenance\.autodetach|gc\.autodetach)$",
+            ])
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let _ = maintenance.status();
+            .stderr(std::process::Stdio::null())
+            .output();
+        let Ok(config) = config else { continue };
+        let mut auto = true;
+        let mut detach: Option<bool> = None;
+        let mut gc_detach: Option<bool> = None;
+        // The last of each wins, as Git reads it.
+        for line in String::from_utf8_lossy(&config.stdout).lines() {
+            let Some((key, value)) = line.split_once(' ') else {
+                continue;
+            };
+            let value = value.trim() == "true";
+            match key {
+                "maintenance.auto" => auto = value,
+                "maintenance.autodetach" => detach = Some(value),
+                "gc.autodetach" => gc_detach = Some(value),
+                _ => {}
+            }
+        }
+        if !auto {
+            continue;
+        }
+        let mut run = location.clone();
+        run.extend(["maintenance", "run", "--auto", "--quiet"].map(ToOwned::to_owned));
+        if detach.or(gc_detach).unwrap_or(true) {
+            run.push("--detach".to_owned());
+        }
+        runs.push(run);
     }
+    runs
+}
+
+/// Run the auto-maintenance deferred since [`defer_auto_maintenance`]
+/// ([`deferred_maintenance`]). A Git older than 2.47 has no `--detach` for
+/// `maintenance run` and refuses it as a usage error; it ran its own in the
+/// foreground, so this does too. A repo gone since (a scratch repo,
+/// removed) is passed over.
+pub fn run_deferred_maintenance() {
+    for run in deferred_maintenance() {
+        let status = |args: &[String]| {
+            raw()
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+        };
+        let detached = run.last().is_some_and(|arg| arg == "--detach");
+        if let Ok(done) = status(&run)
+            && detached
+            && done.code() == Some(USAGE_ERROR)
+        {
+            let _ = status(&run[..run.len() - 1]);
+        }
+    }
+}
+
+/// The exit code Git gives an option it does not know.
+const USAGE_ERROR: i32 = 129;
+
+/// `git` in the C locale, without what [`command`] adds for newgit's own.
+fn raw() -> Command {
+    let mut command = Command::new("git");
+    command.env("LC_ALL", "C").env_remove("LANGUAGE");
+    command
 }

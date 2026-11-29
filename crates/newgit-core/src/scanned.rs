@@ -19,8 +19,15 @@
 //! and which are outside Git), the paths held encrypted, where a tracker's
 //! files sit in the view, the commits the scan was told to leave out (an
 //! adopted history is exempt by design), the repo's shallow commits (a
-//! deepened repo can reach history no scan has seen), and this build. Any
-//! of them changing is a different key, so the next scan is a whole one.
+//! deepened repo can reach history no scan has seen), and the version of
+//! the verdict itself ([`crate::compose::SCAN_RULES`], raised whenever what
+//! a walk refuses changes). Any of them changing is a different key, so the
+//! next scan is a whole one.
+//!
+//! Only walks named plainly are recorded: full commit ids and `refs/…`
+//! names, and `--not` before what is left out. Rev syntax can leave history
+//! out without `--not` (`X^!`, `A..B`), and a walk that left history out
+//! must never be taken for one that judged it.
 //!
 //! The record is a cache, and only ever narrows a walk. Lost, corrupt, or
 //! naming a commit that has since been pruned, it is ignored and the scan
@@ -43,8 +50,10 @@ const KEEP_PER_KEY: usize = 32;
 const KEEP: usize = 256;
 
 /// The rules a scan of `rev_list` in `repo` judges by, as a key; `None`
-/// when the scan cannot be recorded: what it excludes is not fixed commits
-/// (`--all`, a ref name), or it reads objects from somewhere else (`env`).
+/// when the scan cannot be recorded: a rev is anything but a full commit id
+/// or a plain `refs/…` name (rev syntax can leave history out), what it
+/// excludes is not fixed commits (`--all`, a ref name), or it reads objects
+/// from somewhere else (`env`).
 pub fn key(
     repo: &Utf8Path,
     rev_list: &[&str],
@@ -66,14 +75,13 @@ pub fn key(
             excluding = true;
             continue;
         }
-        if token.starts_with('-') || token.starts_with('^') {
-            return None;
-        }
         if excluding {
             if !is_commit_id(token) {
                 return None;
             }
             excluded.push(token);
+        } else if !is_commit_id(token) && !is_plain_ref(token) {
+            return None;
         }
     }
     excluded.sort_unstable();
@@ -81,8 +89,8 @@ pub fn key(
     let mut hasher = Sha256::new();
     hasher.update(
         format!(
-            "outgoing scan, -m, newgit {}\n{mount:?}\n{all:?}\n{held:?}\n{shallow:?}\n{excluded:?}\n",
-            env!("CARGO_PKG_VERSION")
+            "outgoing scan, -m, rules {}\n{mount:?}\n{all:?}\n{held:?}\n{shallow:?}\n{excluded:?}\n",
+            crate::compose::SCAN_RULES
         )
         .as_bytes(),
     );
@@ -120,7 +128,7 @@ pub fn record(repo: &Utf8Path, key: &str, heads: &[String]) {
         return;
     };
     let mut lines = read(&file);
-    for head in heads {
+    for head in heads.iter().filter(|head| is_commit_id(head)) {
         if !lines.iter().any(|(k, h)| k == key && h == head) {
             lines.push((key.to_owned(), head.clone()));
         }
@@ -165,6 +173,22 @@ fn read(file: &Utf8Path) -> Vec<(String, String)> {
         .filter(|(key, head)| key.len() == 64 && is_commit_id(head))
         .map(|(key, head)| (key.to_owned(), head.to_owned()))
         .collect()
+}
+
+/// A ref by its full name and nothing more: no rev syntax (`^`, `~`, `..`,
+/// `@{`, `:`), no pattern, nothing Git would read as other than the ref.
+fn is_plain_ref(text: &str) -> bool {
+    text.starts_with("refs/")
+        && !text.ends_with('/')
+        && !text.ends_with('.')
+        && !text.ends_with(".lock")
+        && !text.contains("..")
+        && !text.contains("@{")
+        && !text.contains("//")
+        && !text.bytes().any(|byte| {
+            byte.is_ascii_control()
+                || matches!(byte, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
 }
 
 fn is_commit_id(text: &str) -> bool {

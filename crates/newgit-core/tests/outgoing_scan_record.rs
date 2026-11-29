@@ -89,21 +89,24 @@ fn a_passed_walk_is_recorded_and_new_work_is_still_judged() {
     commit(&repo, "a.txt", "a\n", "a");
     let clean = commit(&repo, "b.txt", "b\n", "b");
 
-    assert_eq!(scan(&repo, "HEAD", &all), None);
+    assert_eq!(scan(&repo, "refs/heads/main", &all), None);
     assert_eq!(
-        scanned::heads(&repo, &key(&repo, "HEAD", &all)),
+        scanned::heads(&repo, &key(&repo, "refs/heads/main", &all)),
         std::slice::from_ref(&clean)
     );
 
     // New work behind the passed head is walked, and refused.
     let secret = commit(&repo, ".env", "TOKEN=1\n", "adds .env");
-    let found = scan(&repo, "HEAD", &all).expect("the new commit is judged");
+    let found = scan(&repo, "refs/heads/main", &all).expect("the new commit is judged");
     assert_eq!(
         (found.0.as_str(), found.1.as_str()),
         (secret.as_str(), ".env")
     );
     // A refused walk records nothing.
-    assert_eq!(scanned::heads(&repo, &key(&repo, "HEAD", &all)), [clean]);
+    assert_eq!(
+        scanned::heads(&repo, &key(&repo, "refs/heads/main", &all)),
+        [clean]
+    );
 }
 
 #[test]
@@ -115,12 +118,15 @@ fn a_later_walk_stops_at_a_recorded_head() {
     // stopped short of it is the proof that it stopped.
     commit(&repo, ".env", "TOKEN=1\n", "adds .env");
     let head = commit(&repo, "a.txt", "a\n", "a");
-    assert!(scan(&repo, "HEAD", &all).is_some(), "a whole walk finds it");
-    scanned::record(&repo, &key(&repo, "HEAD", &all), &[head]);
+    assert!(
+        scan(&repo, "refs/heads/main", &all).is_some(),
+        "a whole walk finds it"
+    );
+    scanned::record(&repo, &key(&repo, "refs/heads/main", &all), &[head]);
 
     commit(&repo, "b.txt", "b\n", "b");
     assert_eq!(
-        scan(&repo, "HEAD", &all),
+        scan(&repo, "refs/heads/main", &all),
         None,
         "the walk went behind a recorded head"
     );
@@ -133,11 +139,14 @@ fn other_rules_are_another_record() {
     commit(&repo, ".env", "TOKEN=1\n", "adds .env");
     // Passed while `.env` was in Git: nothing to refuse then.
     let inside = definitions(false);
-    assert_eq!(scan(&repo, "HEAD", &inside), None);
+    assert_eq!(scan(&repo, "refs/heads/main", &inside), None);
     // Taken out of Git, the same history is walked whole again.
     let outside = definitions(true);
-    assert_ne!(key(&repo, "HEAD", &inside), key(&repo, "HEAD", &outside));
-    assert!(scan(&repo, "HEAD", &outside).is_some());
+    assert_ne!(
+        key(&repo, "refs/heads/main", &inside),
+        key(&repo, "refs/heads/main", &outside)
+    );
+    assert!(scan(&repo, "refs/heads/main", &outside).is_some());
 }
 
 #[test]
@@ -148,10 +157,10 @@ fn a_record_naming_a_commit_that_is_gone_is_ignored() {
     let secret = commit(&repo, ".env", "TOKEN=1\n", "adds .env");
     scanned::record(
         &repo,
-        &key(&repo, "HEAD", &all),
+        &key(&repo, "refs/heads/main", &all),
         &["0123456789abcdef0123456789abcdef01234567".to_owned()],
     );
-    let found = scan(&repo, "HEAD", &all).expect("walked whole");
+    let found = scan(&repo, "refs/heads/main", &all).expect("walked whole");
     assert_eq!(found.0, secret);
 }
 
@@ -163,8 +172,13 @@ fn excluding_anything_but_commit_ids_is_never_recorded() {
     commit(&repo, "a.txt", "a\n", "a");
     let held = HeldSealed::default();
     // What `--all` or a ref name leaves out can move: no record can stand
-    // for it.
-    for rev_list in [&["HEAD", "--not", "--all"][..], &["HEAD", "--not", "main"]] {
+    // for it. And a rev that is not a plain ref name may be rev syntax.
+    for rev_list in [
+        &["refs/heads/main", "--not", "--all"][..],
+        &["refs/heads/main", "--not", "main"],
+        &["main"],
+        &["refs/heads/main~1"],
+    ] {
         assert_eq!(scanned::key(&repo, rev_list, &[], &all, &held, None), None);
     }
     // Objects borrowed from elsewhere (a push's quarantine) neither.
@@ -173,7 +187,7 @@ fn excluding_anything_but_commit_ids_is_never_recorded() {
         "/x".to_owned(),
     )];
     assert_eq!(
-        scanned::key(&repo, &["HEAD"], &env, &all, &held, None),
+        scanned::key(&repo, &["refs/heads/main"], &env, &all, &held, None),
         None
     );
 }

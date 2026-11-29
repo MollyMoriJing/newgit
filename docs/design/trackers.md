@@ -874,7 +874,12 @@ The gate walks each commit once, not once per push (#325). A walk that
 passes records its heads (`.git/newgit-scanned`), keyed by everything the
 verdict depends on: the definitions, the paths held encrypted, the mount,
 what the walk was told to leave out (fixed commit ids only, never `--all`
-or a ref name), the repo's shallow commits, and the newgit version. A later
+or a ref name), the repo's shallow commits, and the version of the verdict
+itself (`SCAN_RULES`, raised with any change to what a walk refuses). Only
+walks named plainly are recorded: full commit ids and `refs/…` names, since
+rev syntax (`X^!`, `A..B`) can leave history out without `--not`. Each
+commit in the walk's output is marked by two empty fields, which no path
+can produce, so no file's name can pass for a commit that passed. A later
 walk with the same key leaves those heads out, so it judges only commits no
 passed walk has: anything it reaches is either walked or behind a head whose
 whole history passed under the same rules. A changed key is a whole walk; a
