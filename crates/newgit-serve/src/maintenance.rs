@@ -198,6 +198,16 @@ pub fn collect_home_within(app: &App, home: &str, grace: Duration) -> ApiResult<
         let _composing = compose.blocking_lock();
         // For the test that lands while a home is collected.
         app.log.wait_while("hold-home-collect");
+        // Before anything is collected, every kept mirror view `main` would
+        // not write now goes (`mirror::views::sweep`), whatever the mirror
+        // configuration: under the hold, no pin moves meanwhile. One that
+        // cannot be judged goes too (`sweep_home`).
+        if let Err(error) = crate::mirror::views::sweep_home(app, home) {
+            eprintln!(
+                "newgit serve: sweeping {home}'s kept mirror views: {} (every one removed)",
+                error.cause()
+            );
+        }
         // Read under the hold: a tracker's move, which points its landings
         // at its new store, is a landing.
         let borrowers = borrowers(&dir, &store)?;

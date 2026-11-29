@@ -858,8 +858,18 @@ Resolved loudly; each is reversible.
       target asks for since a tracker stopped shipping or a target went)
       and each whose tips are not all behind its tracker's pin on `main` as
       it is then (a purge, `pull --remote --force` then `merge main`, or a
-      rewind). What only it reached goes at the next collection
-      (`serve_mirror_kept_views_lifetime.rs`). The
+      rewind). That sweep is the fast path; the guarantee is that every
+      garbage collection sweeps a home first, under the home's hold (no pin
+      moves meanwhile), whatever the mirror configuration: a project left
+      out of `--github`, or `NEWGIT_SERVE_MIRRORS=off`, is swept all the
+      same. A sweep lists the kept views and their tips before it reads
+      `main`, and a run that writes a kept view reads `main` again after
+      the write and removes what it wrote when its pin is no longer behind
+      `main`'s, so a pull that read `main` before a purge cannot keep the
+      purged line past it. A home whose `main` or definitions cannot be
+      read has every kept view removed: they are a cache. What only a
+      removed view reached goes at that collection
+      (`serve_mirror_kept_views_lifetime.rs`, `serve_mirror_kept_views_gc.rs`). The
       first run after this composes the whole history once (t3code: 9 s);
       after that a one-line change on t3code's mirror lands in about
       1.7 s from delivery, of which the views are about 0.1 s and

@@ -65,13 +65,8 @@ pub fn step_all(app: &App, landed: &BTreeMap<String, u64>) {
         if github.token.is_none() {
             // Nothing is exported, but its pulls keep views: they are swept
             // after its landings all the same.
-            if landed.contains_key(home)
-                && let Err(error) = sweep_home(app, home)
-            {
-                eprintln!(
-                    "{}",
-                    json!({ "export": "could not sweep kept views", "project": home, "why": error.cause() })
-                );
+            if landed.contains_key(home) {
+                swept(home, || super::views::sweep_home(app, home));
             }
             continue;
         }
@@ -113,25 +108,20 @@ pub fn step_all(app: &App, landed: &BTreeMap<String, u64>) {
     }
 }
 
-/// Sweep `home`'s kept views ([`super::views::sweep`]) and export nothing.
-fn sweep_home(app: &App, home: &str) -> ApiResult<()> {
-    let Some(id) = parse_project_key(home) else {
-        return Ok(());
+/// Say how a sweep of `home`'s kept views went, a panic in it caught: the
+/// thread goes on, and the next landing's pass or garbage collection
+/// (which sweeps every home first) tries again.
+fn swept(home: &str, sweep: impl FnOnce() -> ApiResult<()>) {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(sweep));
+    let why = match ran {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error.cause().to_owned(),
+        Err(panic) => format!("it panicked: {}", super::panic_text(&*panic)),
     };
-    let (project, list) = {
-        let db = app.db.lock();
-        let project = match ProjectContext::open(app, &db, &id) {
-            Ok(project) => project,
-            Err(error) if error.status == 404 => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let Some(list) = db::list_of(&db, home, "main")? else {
-            return Ok(());
-        };
-        (project, list)
-    };
-    let bench = Workbench::open(&project, None, list)?;
-    super::views::sweep(&project, &bench)
+    eprintln!(
+        "{}",
+        json!({ "export": "could not sweep kept views", "project": home, "why": why })
+    );
 }
 
 /// Export each of `home`'s targets on GitHub.
@@ -162,7 +152,8 @@ fn export_home(app: &App, home: &str) -> ApiResult<()> {
         (project, list, stamp, seen, pulls)
     };
     let bench = Workbench::open(&project, None, list)?;
-    super::views::sweep(&project, &bench)?;
+    // A sweep that fails says so and fails no export.
+    swept(home, || super::views::sweep(&project, &bench));
     let targets: Vec<ExportTarget> = bench
         .targets()?
         .into_iter()
