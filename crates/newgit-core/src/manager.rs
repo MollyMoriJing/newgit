@@ -1408,6 +1408,10 @@ pub struct BranchExport {
     /// `gh` in the workspace resolves to this target, so `gh pr create`
     /// needs no `-R`. False when the work belongs to more than one target.
     pub gh_resolved: bool,
+    /// The work ships here. False for a target that only holds this branch
+    /// from an earlier push (the work there was reset away), which is
+    /// brought up to date but is no place for a pull request.
+    pub holds_work: bool,
     pub result: std::result::Result<BranchExported, String>,
 }
 
@@ -4765,12 +4769,17 @@ impl BranchManager {
         record.source.store_ref = store_ref;
         log.save(&record)?;
 
-        let undo = self.undo(
+        // Its safety checkpoint is of an instance spawned a moment ago,
+        // under this lock, holding nothing anyone made: kept here for redo,
+        // never sent to the remote, which would push every tracker it binds
+        // (a pin of `site`, of `agent-notes`) for a state nobody can want.
+        let undo = self.undo_syncing(
             &branch.name,
             &UndoOptions {
                 to: Some(record.id.clone()),
                 ..UndoOptions::default()
             },
+            CheckpointSync::Local,
         )?;
         warnings.extend(undo.warnings.iter().cloned());
         branch = self.store.find_branch(&branch.name)?;
@@ -11428,12 +11437,29 @@ impl BranchManager {
                     url: String::new(),
                     repo: String::new(),
                     gh_resolved: false,
+                    holds_work: false,
                     branch: branch.source_ref.clone(),
                     result: Err(error.to_string()),
                 }];
             }
         };
         let routing = self.route_branch(branch, &targets);
+        // Where the work goes, and wherever newgit has put this branch
+        // before: a reset (and force-push) that took the work away still has
+        // to reach a target holding the old branch, or a pull request there
+        // could merge what was discarded. A target never exported to has no
+        // record, so a branch of nothing still goes nowhere (#495).
+        let mut exporting = routing.exporting.clone();
+        for target in targets.iter().filter(|target| target.branches) {
+            if !exporting.iter().any(|known| known.name == target.name)
+                && self
+                    .source
+                    .rev_parse(&pushed_branch_ref(&target.name, &branch.slug))
+                    .is_ok()
+            {
+                exporting.push(target);
+            }
+        }
         // What `head` was split into when the caller says, the instance's
         // tracker branches otherwise.
         let from_branches = split.is_none();
@@ -11441,7 +11467,7 @@ impl BranchManager {
         for definition in self
             .carved_definitions()
             .into_iter()
-            .filter(|_| from_branches && !routing.exporting.is_empty())
+            .filter(|_| from_branches && !exporting.is_empty())
         {
             let commit = [format!("instances/{}", branch.slug), "main".to_owned()]
                 .iter()
@@ -11454,8 +11480,7 @@ impl BranchManager {
                 list.insert(definition.name.clone(), commit);
             }
         }
-        let exports: Vec<BranchExport> = routing
-            .exporting
+        let exports: Vec<BranchExport> = exporting
             .iter()
             .map(|target| {
                 let result = (|| {
@@ -11493,23 +11518,7 @@ impl BranchManager {
                         recorded.is_some(),
                     )?;
                     self.source.update_ref(&pushed_ref, &view.tip)?;
-                    crate::source::run_git_env(
-                        &[
-                            "-C",
-                            branch.workspace_path.as_str(),
-                            "fetch",
-                            "--quiet",
-                            "--no-tags",
-                            self.store.paths().project_root.as_str(),
-                            &format!(
-                                "+{}:refs/remotes/{}/{}",
-                                export_ref(&target.name, &format!("instances/{}", branch.slug)),
-                                target.name,
-                                branch.source_ref
-                            ),
-                        ],
-                        &[],
-                    )?;
+                    self.record_branch_export(branch, target, &view.tip, view.tip == head)?;
                     Ok::<_, NewgitError>(BranchExported {
                         replaced,
                         same_commits: view.tip == head,
@@ -11525,6 +11534,10 @@ impl BranchManager {
                     url: target.push_url(),
                     repo: target.url.clone(),
                     gh_resolved: routing.resolved == Some(target.name.as_str()),
+                    holds_work: routing
+                        .exporting
+                        .iter()
+                        .any(|known| known.name == target.name),
                     branch: branch.source_ref.clone(),
                     result: result.map_err(|error| error.to_string()),
                 }
@@ -11536,6 +11549,57 @@ impl BranchManager {
             let _ = self.point_gh(branch, &targets, routing.resolved);
         }
         exports
+    }
+
+    /// Record in `branch`'s workspace, as `refs/remotes/<target>/<branch>`,
+    /// that `target` holds `tip` there, for `gh`. When `tip` is the
+    /// workspace's own commit (`same`), a ref move. Otherwise its commits are
+    /// the target's own, fetched on top of the target's `main`, which every
+    /// checkpoint brings into the workspace ([`Self::route_export_remotes`]),
+    /// so the fetch is the export's new commits. Never into a workspace that
+    /// left out the tracker the target is rooted at: that `main` is not
+    /// there, and the fetch would be the tracker's whole history as exported
+    /// (281,000 objects for t3code). Routing sends no branch there now
+    /// ([`Self::touched_trackers`]); this holds even if it did.
+    fn record_branch_export(
+        &self,
+        branch: &BranchInstance,
+        target: &ExportTarget,
+        tip: &str,
+        same: bool,
+    ) -> Result<()> {
+        let workspace = branch.workspace_path.as_str();
+        let remote_ref = format!("refs/remotes/{}/{}", target.name, branch.source_ref);
+        if same {
+            return crate::source::run_git_env(
+                &["-C", workspace, "update-ref", &remote_ref, tip],
+                &[],
+            )
+            .map(drop);
+        }
+        if target
+            .root
+            .as_ref()
+            .is_some_and(|root| branch.dropped.contains(root))
+        {
+            return Ok(());
+        }
+        crate::source::run_git_env(
+            &[
+                "-C",
+                workspace,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                self.store.paths().project_root.as_str(),
+                &format!(
+                    "+{}:{remote_ref}",
+                    export_ref(&target.name, &format!("instances/{}", branch.slug)),
+                ),
+            ],
+            &[],
+        )
+        .map(drop)
     }
 
     /// Export instance `instance`'s branch to target `name` again, as its
@@ -12407,12 +12471,24 @@ impl BranchManager {
         message: Option<&str>,
         reason: CheckpointReason,
     ) -> Result<CheckpointOutcome> {
+        self.checkpoint_branch_syncing(branch, message, reason, CheckpointSync::Remote)
+    }
+
+    /// [`Self::checkpoint_branch`], kept on this machine with
+    /// [`CheckpointSync::Local`].
+    fn checkpoint_branch_syncing(
+        &self,
+        branch: &mut BranchInstance,
+        message: Option<&str>,
+        reason: CheckpointReason,
+        sync: CheckpointSync,
+    ) -> Result<CheckpointOutcome> {
         // A checkpoint writes its store ref before its record. One that
         // fails between the two leaves a ref no record names, holding the
         // workspace's objects: deleted here, so a retry does not pile them up.
         let log = self.checkpoint_log(branch);
         let id = log.next_id()?;
-        let taken = self.take_checkpoint(branch, message, reason);
+        let taken = self.take_checkpoint(branch, message, reason, sync);
         if taken.is_err() {
             let store_ref = format!("refs/newgit/checkpoints/{}/{id}", branch.slug);
             let recorded = log
@@ -12431,6 +12507,7 @@ impl BranchManager {
         branch: &mut BranchInstance,
         message: Option<&str>,
         reason: CheckpointReason,
+        sync: CheckpointSync,
     ) -> Result<CheckpointOutcome> {
         debug_assert!(
             self.held_lock(&branch.slug).is_some(),
@@ -12722,8 +12799,9 @@ impl BranchManager {
         let mut left_out = Vec::new();
         let mut sync_refused = false;
         // Except the one `remove` takes: the instance leaves the remote
-        // right after, and a removal must not wait on the network.
-        let synced = if reason == CheckpointReason::Remove {
+        // right after, and a removal must not wait on the network. And one
+        // kept local on purpose (a spawn's own restore, see `CheckpointSync`).
+        let synced = if reason == CheckpointReason::Remove || sync == CheckpointSync::Local {
             Ok(Vec::new())
         } else {
             self.sync_checkpoint(branch, &record)
@@ -13945,6 +14023,24 @@ impl BranchManager {
                 readable.insert(tracker.clone());
                 continue;
             }
+            // Every commit the checkpoint names of it is here already (a
+            // tracker it did not change, which this machine has as far as
+            // that): nothing to fetch. The credential above is still asked
+            // for, since it says whether this person may read the tracker.
+            let named: Vec<&String> = [code.head.get(tracker), code.tip.get(tracker)]
+                .into_iter()
+                .flatten()
+                .collect();
+            if !named.is_empty()
+                && named.iter().all(|commit| {
+                    self.source
+                        .rev_parse(&format!("{commit}^{{commit}}"))
+                        .is_ok()
+                })
+            {
+                readable.insert(tracker.clone());
+                continue;
+            }
             let heads = format!("+refs/heads/*:refs/newgit/imported-trackers/{tracker}/heads/*");
             // A fork holds the checkpoint's own commit only when the tracker
             // had moved at that checkpoint; otherwise its heads have it. Both
@@ -14869,6 +14965,17 @@ impl BranchManager {
     /// `to` names one. The current state is checkpointed first, so undo is
     /// always undoable and running it twice is redo.
     pub fn undo(&self, instance: &str, options: &UndoOptions) -> Result<UndoOutcome> {
+        self.undo_syncing(instance, options, CheckpointSync::Remote)
+    }
+
+    /// [`Self::undo`], saying whether its safety checkpoint goes to the
+    /// remote as every other checkpoint does.
+    fn undo_syncing(
+        &self,
+        instance: &str,
+        options: &UndoOptions,
+        safety_sync: CheckpointSync,
+    ) -> Result<UndoOutcome> {
         self.require_resolvable_graph()?;
         let (_lock, mut branch) = self.locked_branch(instance)?;
         self.require_workspace(&branch)?;
@@ -14924,10 +15031,11 @@ impl BranchManager {
                 .push_str(" (captured after an incomplete undo; contents may be partial)");
         }
 
-        let safety = self.checkpoint_branch(
+        let safety = self.checkpoint_branch_syncing(
             &mut branch,
             Some(&safety_message),
             CheckpointReason::BeforeUndo,
+            safety_sync,
         )?;
         let mut warnings = safety.warnings.clone();
 
@@ -17590,15 +17698,26 @@ fn descends_from(name: &str, ancestor: &str) -> bool {
     false
 }
 
+/// Whether a checkpoint goes to the project's remote once it is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckpointSync {
+    /// As every checkpoint does.
+    Remote,
+    /// Kept on this machine: the safety checkpoint of the restore that
+    /// finishes a spawn from a checkpoint.
+    Local,
+}
+
 /// Which `branches = true` targets an instance's work belongs to, and which
 /// of them `gh` resolves to.
 struct ExportRouting<'a> {
     /// Where the branch is exported: the targets that ship a tracker the work
-    /// touched. When none does, every target that takes branches, except
-    /// one rooted at a tracker the work did not touch.
+    /// touched, and no other. When none does, nowhere: a branch there would
+    /// be the target's `main` again, and a pull request of it empty (#495).
     exporting: Vec<&'a ExportTarget>,
     /// The one target `gh pr create` opens a pull request against — only when
-    /// the work belongs to exactly one.
+    /// the work belongs to exactly one, or, before any work, when only one
+    /// target takes branches.
     resolved: Option<&'a str>,
 }
 
@@ -17616,9 +17735,9 @@ fn route_to_targets<'a>(
         .filter(|target| touched.iter().any(|tracker| ships(target, tracker)))
         .collect();
     let candidates = if covering.is_empty() {
-        taking
+        &taking
     } else {
-        covering
+        &covering
     };
     // A target rooted at a tracker the work left alone has nothing to take,
     // and composing it for nothing would fetch that tracker's whole history.
@@ -17632,7 +17751,7 @@ fn route_to_targets<'a>(
         [only] if exported(only) => Some(only.name.as_str()),
         _ => None,
     };
-    let exporting = candidates.iter().copied().filter(exported).collect();
+    let exporting = covering.iter().copied().filter(exported).collect();
     ExportRouting {
         exporting,
         resolved,
