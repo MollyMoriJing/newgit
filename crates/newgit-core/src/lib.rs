@@ -25,6 +25,7 @@ pub mod preflight;
 pub mod remote;
 pub mod render;
 pub mod resource;
+pub mod scanned;
 pub mod snapshots;
 pub mod source;
 pub mod store;

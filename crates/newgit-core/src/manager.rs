@@ -124,6 +124,18 @@ pub struct BranchManager {
     /// tracker, rev, what the remote has, and recipients: worked out once
     /// per command, though a send checks it more than once.
     unsent: Mutex<BTreeMap<String, BTreeMap<String, crate::tracker_repo::Unsent>>>,
+    /// [`crate::tracker_repo::fork_records`], read once ([`Self::recorded_forks`])
+    /// and dropped when this manager records or forgets a fork: a sync asked
+    /// for them a dozen times (#325).
+    recorded_forks: Mutex<Option<Vec<(String, String)>>>,
+    /// For [`Self::target_at_origin`]: the store's `origin` URLs, and each
+    /// export URL as Git would use it. Configuration this manager never
+    /// writes, asked about on every export (#325).
+    origin_spellings: Mutex<Option<OriginSpellings>>,
+    /// [`Self::touched_trackers`]'s verdict for a tracker, by its name, its
+    /// instance tip, its `main` and the remote's: commits, so the verdict is the same
+    /// each time they are (routing asks once per export target, #325).
+    touched: Mutex<BTreeMap<TouchedKey, bool>>,
     /// Forks whose definitions need fixing, as `(tracker, why)`: only a
     /// manager opened with [`BranchManager::open_to_repair`] has any.
     fork_problems: Vec<(String, String)>,
@@ -1920,6 +1932,9 @@ impl BranchManager {
             audiences: Mutex::new(BTreeMap::new()),
             reseal_failures: Mutex::new(BTreeMap::new()),
             unsent: Mutex::new(BTreeMap::new()),
+            recorded_forks: Mutex::new(None),
+            origin_spellings: Mutex::new(None),
+            touched: Mutex::new(BTreeMap::new()),
             fork_problems,
             restoring: Mutex::new(BTreeSet::new()),
         })
@@ -1934,8 +1949,7 @@ impl BranchManager {
     /// What this machine recorded each fork started at, for split: a commit
     /// that drops or changes `from` is still held to it.
     fn fork_records(&self) -> Vec<crate::tracker::EarlierFork> {
-        crate::tracker_repo::fork_records(&self.store.paths().tracker_store)
-            .unwrap_or_default()
+        self.recorded_forks()
             .into_iter()
             .map(|(fork, upstream)| crate::tracker::EarlierFork {
                 audience: self
@@ -1947,6 +1961,32 @@ impl BranchManager {
                 upstream,
             })
             .collect()
+    }
+
+    /// Every `(fork, upstream)` this machine has recorded
+    /// ([`crate::tracker_repo::fork_records`]), read once per manager.
+    pub(crate) fn recorded_forks(&self) -> Vec<(String, String)> {
+        let mut cached = self
+            .recorded_forks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(records) = &*cached {
+            return records.clone();
+        }
+        let Ok(records) = crate::tracker_repo::fork_records(&self.store.paths().tracker_store)
+        else {
+            return Vec::new();
+        };
+        *cached = Some(records.clone());
+        records
+    }
+
+    /// This manager recorded or forgot a fork: read them again.
+    fn forks_changed(&self) {
+        *self
+            .recorded_forks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Forks whose definitions need fixing, as `(tracker, why)`, when this
@@ -3180,6 +3220,16 @@ impl BranchManager {
     /// split, naming it. Secrets are checked where work leaves, by
     /// [`Self::refuse_outside_git`], against exactly what is sent.
     fn split_instance(&self, slug: &str, tip: &str) -> Result<usize> {
+        Ok(self.split_instance_outcome(slug, tip)?.made.len())
+    }
+
+    /// [`Self::split_instance`], with what the split made of `tip`: a sync
+    /// publishes that index, rather than splitting `tip` again (#325).
+    fn split_instance_outcome(
+        &self,
+        slug: &str,
+        tip: &str,
+    ) -> Result<crate::compose::SplitOutcome> {
         self.prepare_projection()?;
         let dropped = if slug == PROJECT_ROOT_INSTANCE {
             BTreeSet::new()
@@ -3199,7 +3249,7 @@ impl BranchManager {
                 .map(|(tracker, commit)| (tracker.as_str(), commit.as_str())),
             &branch,
         )?;
-        Ok(outcome.made.len())
+        Ok(outcome)
     }
 
     /// [`Self::learn_view_from`] before `branch`'s commits up to `tip` are
@@ -3228,8 +3278,12 @@ impl BranchManager {
         env: &[(String, String)],
     ) -> Result<()> {
         let all = self.all_definitions();
-        self.refuse_held_sealed(repo, rev_list, env, None)?;
-        match crate::compose::find_outside_git(repo, rev_list, env, &all)? {
+        let held = self.held_sealed_paths()?;
+        let found = crate::compose::scan_outgoing(repo, rev_list, env, &all, &held, None)?;
+        if let Some((commit, path)) = found.held_sealed {
+            return Err(self.held_sealed_refusal(&commit, &path));
+        }
+        match found.outside_git {
             None => Ok(()),
             Some((commit, path, tracker)) => Err(NewgitError::SplitRefused(format!(
                 "commit {} changes `{path}`, which belongs to `{tracker}`, a tracker outside \
@@ -3241,28 +3295,16 @@ impl BranchManager {
         }
     }
 
-    /// Refuse when a commit about to be pushed through Git adds or changes
+    /// The refusal when a commit about to be pushed through Git adds or changes
     /// a path this machine has held encrypted content at, whatever tracker
     /// claims it now (a definition turned `git = true`, or a tracker in Git
     /// claiming the path, #338): the same confirmation a capture in
     /// plaintext waits for, `newgit tracker allow-plaintext <path>`.
-    fn refuse_held_sealed(
-        &self,
-        repo: &Utf8Path,
-        rev_list: &[&str],
-        env: &[(String, String)],
-        mount: Option<&Utf8Path>,
-    ) -> Result<()> {
-        let held = self.held_sealed_paths()?;
-        let Some((commit, path)) =
-            crate::compose::find_held_sealed(repo, rev_list, env, &held, mount)?
-        else {
-            return Ok(());
-        };
-        let owner = crate::tracker::owner_of(&self.all_definitions(), Utf8Path::new(&path))
+    fn held_sealed_refusal(&self, commit: &str, path: &str) -> NewgitError {
+        let owner = crate::tracker::owner_of(&self.all_definitions(), Utf8Path::new(path))
             .map_or_else(|| "root".to_owned(), |owner| owner.name.clone());
-        let quoted = encryption::shell_quote(&path);
-        Err(NewgitError::PlaintextRefused(format!(
+        let quoted = encryption::shell_quote(path);
+        NewgitError::PlaintextRefused(format!(
             "commit {} changes `{path}`, which held content encrypted to its audience on this \
              machine (captured encrypted here, or decrypted into a workspace here). It belongs \
              to `{owner}` now, a tracker in Git, so it would be pushed as it is. Definitions \
@@ -3272,7 +3314,7 @@ impl BranchManager {
              --amend`, or an interactive rebase if the commit is older) and try again. Who \
              changed the definitions: `git log -p -- .newgit/trackers/`",
             &commit[..commit.len().min(12)]
-        )))
+        ))
     }
 
     /// Put branch `branch` here, composed from root's `main` in the tracker
@@ -3346,10 +3388,13 @@ impl BranchManager {
                 plain.push(*commit);
                 continue;
             };
-            self.refuse_held_sealed(&root, &[commit], &[], Some(&mount))?;
-            if let Some((found, path, owner)) =
-                crate::compose::find_outside_git_under(&root, &[commit], &[], &all, Some(&mount))?
-            {
+            let held = self.held_sealed_paths()?;
+            let outgoing =
+                crate::compose::scan_outgoing(&root, &[commit], &[], &all, &held, Some(&mount))?;
+            if let Some((found, path)) = outgoing.held_sealed {
+                return Err(self.held_sealed_refusal(&found, &path));
+            }
+            if let Some((found, path, owner)) = outgoing.outside_git {
                 return Err(NewgitError::SplitRefused(format!(
                     "commit {} of `{tracker}` changes `{path}`, which belongs to `{owner}`, a \
                      tracker outside Git: its files (secrets among them) never leave this \
@@ -5350,25 +5395,14 @@ impl BranchManager {
         outbox: &Utf8Path,
         dropped: &BTreeSet<String>,
     ) -> Result<()> {
+        let known = GitSource::remote_config(workspace);
+        let config =
+            |key: &str, value: &str| GitSource::set_remote_config(workspace, &known, key, value);
         let workspace = workspace.as_str();
-        let config = |key: &str, value: &str| {
-            crate::source::run_git_env(&["-C", workspace, "config", key, value], &[]).map(|_| ())
-        };
         // A remote this made for a target no definition declares any more
         // (renamed, or taken out of `export`): pushing to it could only fail.
-        let made = crate::source::run_git_env(
-            &[
-                "-C",
-                workspace,
-                "config",
-                "--get-regexp",
-                "^remote\\..*\\.receivepack$",
-            ],
-            &[],
-        )
-        .unwrap_or_default();
-        for line in made.lines() {
-            let Some((key, command)) = line.split_once(' ') else {
+        for (key, commands) in &known {
+            let Some(command) = commands.first() else {
                 continue;
             };
             let Some(remote) = key
@@ -5466,49 +5500,123 @@ impl BranchManager {
     /// `instances/<slug>` has commits their `main` does not. The root makes a
     /// commit for every view commit, moving its pins when the work was in a
     /// child, so it counts only when its own files changed.
+    ///
+    /// Never one the instance dropped: its workspace has none of its files,
+    /// so its branch is only ever where the instance's base pinned it. That
+    /// pin can be ahead of this machine's `main` of the tracker (root's
+    /// `main` moved it on the remote, a mirror pull), which read as work and
+    /// exported a branch of nothing to its target (#495). For the same
+    /// reason, a branch the remote's `main` already has is not work either.
     fn touched_trackers(&self, branch: &BranchInstance) -> Vec<String> {
         let instance = format!("instances/{}", branch.slug);
-        self.carved_definitions()
+        let definitions: Vec<TrackerDefinition> = self
+            .carved_definitions()
+            .into_iter()
+            .filter(|definition| !branch.dropped.contains(&definition.name))
+            .collect();
+        // Every tip, `main` and remote `main` in one read: most trackers an
+        // instance binds it never touched, and those are answered by the
+        // ids alone (#325).
+        let names: Vec<String> = definitions
+            .iter()
+            .flat_map(|definition| {
+                [
+                    local_tracker_ref(&definition.name, &instance),
+                    local_tracker_ref(&definition.name, "main"),
+                    remote_tracker_main(&definition.name),
+                ]
+            })
+            .collect();
+        let resolved = self.source.ref_revs(&names).ok();
+        let rev = |name: &str| match &resolved {
+            Some(resolved) => resolved
+                .get(name)
+                .cloned()
+                .ok_or_else(|| NewgitError::Unsupported(format!("no ref `{name}`"))),
+            None => self.source.rev_parse(name),
+        };
+        definitions
             .into_iter()
             .filter(|definition| {
-                let Ok(tip) = self
-                    .source
-                    .rev_parse(&local_tracker_ref(&definition.name, &instance))
-                else {
+                let Ok(tip) = rev(&local_tracker_ref(&definition.name, &instance)) else {
                     return false;
                 };
-                let Ok(main) = self
-                    .source
-                    .rev_parse(&local_tracker_ref(&definition.name, "main"))
-                else {
+                let Ok(main) = rev(&local_tracker_ref(&definition.name, "main")) else {
                     return true;
                 };
-                // Neither way round means nothing across a shallow cut, and
-                // this answer decides where the branch is exported.
-                if !self.source.is_ancestor(&tip, &main).unwrap_or(true)
-                    && !self.source.is_ancestor(&main, &tip).unwrap_or(true)
-                    && let Err(error) = self.need_history(&definition.name)
+                if tip == main {
+                    return false;
+                }
+                let remote = if self.remote.is_some() {
+                    rev(&remote_tracker_main(&definition.name)).ok()
+                } else {
+                    None
+                };
+                let key = (
+                    definition.name.clone(),
+                    tip.clone(),
+                    main.clone(),
+                    remote.clone(),
+                );
+                if let Some(known) = self
+                    .touched
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&key)
                 {
-                    eprintln!(
-                        "newgit: could not fetch `{}`'s history: {error}",
-                        definition.name
-                    );
+                    return *known;
                 }
-                if self.source.is_ancestor(&tip, &main).unwrap_or(true) {
-                    return false;
-                }
-                if !definition.owns_everything() {
-                    return true;
-                }
-                let Ok(base) = self.source.merge_base(&main, &tip) else {
-                    return true;
-                };
-                self.source
-                    .changes_outside(&base, &tip, crate::compose::PINS_DIR)
-                    .unwrap_or(true)
+                let touched = self.touched_between(definition, &tip, &main, remote.as_deref());
+                self.touched
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key, touched);
+                touched
             })
             .map(|definition| definition.name)
             .collect()
+    }
+
+    /// Whether `tip`, a tracker's instance branch, has work its `main`
+    /// (and the remote's `main`, `remote`) does not: [`Self::touched_trackers`]
+    /// for one tracker.
+    fn touched_between(
+        &self,
+        definition: &TrackerDefinition,
+        tip: &str,
+        main: &str,
+        remote: Option<&str>,
+    ) -> bool {
+        // Neither way round means nothing across a shallow cut, and
+        // this answer decides where the branch is exported.
+        let mut behind = self.source.is_ancestor(tip, main).unwrap_or(true);
+        if !behind && !self.source.is_ancestor(main, tip).unwrap_or(true) {
+            if let Err(error) = self.need_history(&definition.name) {
+                eprintln!(
+                    "newgit: could not fetch `{}`'s history: {error}",
+                    definition.name
+                );
+            }
+            behind = self.source.is_ancestor(tip, main).unwrap_or(true);
+        }
+        if behind {
+            return false;
+        }
+        // This machine's `main` can lag the remote's, which has it.
+        if let Some(remote) = remote
+            && (remote == tip || self.source.is_ancestor(tip, remote).unwrap_or(false))
+        {
+            return false;
+        }
+        if !definition.owns_everything() {
+            return true;
+        }
+        let Ok(base) = self.source.merge_base(main, tip) else {
+            return true;
+        };
+        self.source
+            .changes_outside(&base, tip, crate::compose::PINS_DIR)
+            .unwrap_or(true)
     }
 
     /// Which `branches = true` targets this instance's work belongs to: the
@@ -5556,12 +5664,13 @@ impl BranchManager {
         targets: &[ExportTarget],
         resolved: Option<&str>,
     ) -> Result<()> {
+        let known = GitSource::remote_config(&branch.workspace_path);
         let workspace = branch.workspace_path.as_str();
         for target in targets.iter().filter(|target| target.branches) {
             let key = format!("remote.{}.gh-resolved", target.name);
             if resolved == Some(target.name.as_str()) {
-                crate::source::run_git_env(&["-C", workspace, "config", &key, "base"], &[])?;
-            } else {
+                GitSource::set_remote_config(&branch.workspace_path, &known, &key, "base")?;
+            } else if known.contains_key(&key) {
                 // Exit 5 is "was not set", which is the state wanted.
                 let _ = crate::source::run_git_env(
                     &["-C", workspace, "config", "--unset-all", &key],
@@ -8621,6 +8730,7 @@ impl BranchManager {
             self.store.save_tracker_definition(updated)?;
         }
         crate::tracker_repo::record_fork(&self.store.paths().tracker_store, name, &from.name)?;
+        self.forks_changed();
         let forked = self.lane(name);
         let main = forked.fork_from(&lane)?.ok_or_else(|| {
             NewgitError::Unsupported(format!("`{shown}`'s `main` went away while forking it"))
@@ -8701,8 +8811,7 @@ impl BranchManager {
 
         // Named by `from`, or recorded as having started at it: either way
         // its audience is a ceiling on theirs.
-        let records = crate::tracker_repo::fork_records(&self.store.paths().tracker_store)
-            .unwrap_or_default();
+        let records = self.recorded_forks();
         let forks: Vec<String> = self
             .all_definitions()
             .iter()
@@ -8756,6 +8865,7 @@ impl BranchManager {
 
         let path = self.store.delete_tracker_definition(name)?;
         crate::tracker_repo::forget_fork(&self.store.paths().tracker_store, name)?;
+        self.forks_changed();
         Ok(RemoveTrackerOutcome {
             path,
             gitignore_removed,
@@ -11005,20 +11115,40 @@ impl BranchManager {
                 .map(|out| out.trim().to_owned())
                 .filter(|out| !out.is_empty())
         };
-        let mut origins: Vec<String> = git(&["config", "--get", "remote.origin.url"])
-            .into_iter()
-            .collect();
-        for push in [false, true] {
-            origins.extend(self.source.remote_url(PUBLISH_REMOTE, push)?);
+        let mut known = self
+            .origin_spellings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.is_none() {
+            let mut origins: Vec<String> = git(&["config", "--get", "remote.origin.url"])
+                .into_iter()
+                .collect();
+            for push in [false, true] {
+                origins.extend(self.source.remote_url(PUBLISH_REMOTE, push)?);
+            }
+            *known = Some(OriginSpellings {
+                origins,
+                urls: BTreeMap::new(),
+            });
         }
-        if origins.is_empty() {
+        let Some(known) = known.as_mut() else {
+            return Ok(None);
+        };
+        if known.origins.is_empty() {
             return Ok(None);
         }
-        Ok(targets.iter().find_map(|target| {
+        for target in targets {
             let url = target.push_url();
+            known
+                .urls
+                .entry(url)
+                .or_insert_with_key(|url| git(&["ls-remote", "--get-url", "--", url]));
+        }
+        let origins = &known.origins;
+        Ok(targets.iter().find_map(|target| {
             let spellings: Vec<String> = [
                 Some(target.url.clone()),
-                git(&["ls-remote", "--get-url", "--", &url]),
+                known.urls.get(&target.push_url()).cloned().flatten(),
             ]
             .into_iter()
             .flatten()
@@ -12970,22 +13100,30 @@ impl BranchManager {
             };
             // Git's "yes" holds on a snapshot; only its "no" means nothing.
             // Neither way round is a real merge, and a merge needs a base.
-            if let Some(main) = &current
-                && !self.source.is_ancestor(&merge.commit, main)?
-                && !self.source.is_ancestor(main, &merge.commit)?
-            {
+            // Each asked once, and again only after the history came.
+            let ancestry = |main: &str| -> Result<(bool, bool)> {
+                let behind = self.source.is_ancestor(&merge.commit, main)?;
+                let ahead = !behind && self.source.is_ancestor(main, &merge.commit)?;
+                Ok((behind, ahead))
+            };
+            let mut known = match &current {
+                Some(main) => Some(ancestry(main)?),
+                None => None,
+            };
+            if let (Some(main), Some((false, false))) = (&current, known) {
                 self.need_history(&merge.tracker)?;
+                known = Some(ancestry(main)?);
             }
-            let caught_up = match &current {
-                None => merge.commit.clone(),
-                Some(main) if self.source.is_ancestor(&merge.commit, main)? => continue,
-                Some(main) if self.source.is_ancestor(main, &merge.commit)? => merge.commit.clone(),
+            let caught_up = match (&current, known) {
+                (None, _) | (_, None) => merge.commit.clone(),
+                (Some(_), Some((true, _))) => continue,
+                (Some(_), Some((_, true))) => merge.commit.clone(),
                 // Its line was reset here (`pull --remote --force`, #442):
                 // `main` is the old line, replaced, never merged back in.
-                Some(main) if self.reset_replaces(&merge.tracker, main, &merge.commit)? => {
+                (Some(main), _) if self.reset_replaces(&merge.tracker, main, &merge.commit)? => {
                     merge.commit.clone()
                 }
-                Some(main) => match self.merge_commits(
+                (Some(main), _) => match self.merge_commits(
                     main,
                     &merge.commit,
                     &format!("Merge `{name}` into {into}"),
@@ -13597,17 +13735,18 @@ impl BranchManager {
     /// with it (`pins_shared_with_main`) — is forked the first time and
     /// gets its branch (`refs/heads/<instance>`) and the checkpoint's commit
     /// pushed there. Returns the checkpoint as indexes.
+    ///
+    /// `head` is what splitting the record's head made (the sync split it
+    /// into the instance's branches just before).
     fn publish_code(
         &self,
         remote: &dyn Remote,
         project: &str,
         branch: &BranchInstance,
         record: &CheckpointRecord,
+        head: crate::compose::State,
     ) -> Result<crate::checkpoint::CodeState> {
         let root = self.store.paths().project_root.clone();
-        let head = self
-            .split_view(&record.source.head_rev, &branch.dropped)?
-            .index;
         let tip = match &record.source.dirty_rev {
             None => head.clone(),
             Some(dirty) => self.split_view(dirty, &branch.dropped)?.index,
@@ -14373,26 +14512,67 @@ impl BranchManager {
     /// Whether every ref `refspecs` sends to `repo` is, as it stands, what
     /// was last sent there: a tracker this checkpoint did not change.
     fn pushed_already(&self, repo: &str, refspecs: &[String]) -> bool {
-        let store = format!("--git-dir={}", self.store.paths().tracker_store);
-        refspecs.iter().all(|refspec| {
+        let mut pairs = Vec::with_capacity(refspecs.len());
+        for refspec in refspecs {
             let Some((source, destination)) = refspec.trim_start_matches('+').split_once(':')
             else {
                 return false;
             };
-            let rev = |name: &str| {
-                crate::source::run_git_env(&[&store, "rev-parse", "-q", "--verify", name], &[]).ok()
-            };
-            match (rev(source), rev(&self.sent_ref(repo, destination))) {
-                (Some(now), Some(sent)) => now == sent,
-                _ => false,
+            // Full ref names, so one `for-each-ref` reads both sides of
+            // every refspec.
+            if !source.starts_with("refs/") {
+                return false;
             }
+            pairs.push((source.to_owned(), self.sent_ref(repo, destination)));
+        }
+        let store = format!("--git-dir={}", self.store.paths().tracker_store);
+        let mut args = vec![
+            store.as_str(),
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+        ];
+        args.extend(
+            pairs
+                .iter()
+                .flat_map(|(source, sent)| [source.as_str(), sent.as_str()]),
+        );
+        let Ok(listing) = crate::source::run_git_env(&args, &[]) else {
+            return false;
+        };
+        let refs: BTreeMap<&str, &str> = listing
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(oid, name)| (name, oid))
+            .collect();
+        pairs.iter().all(|(source, sent)| {
+            matches!(
+                (refs.get(source.as_str()), refs.get(sent.as_str())),
+                (Some(now), Some(sent)) if now == sent
+            )
         })
     }
 
     /// Remember what `refspecs` just sent to `repo` (see [`Self::pushed_already`]).
     fn record_pushed(&self, repo: &str, refspecs: &[String]) {
         let store = format!("--git-dir={}", self.store.paths().tracker_store);
+        // One transaction for them all; one at a time, each on its own, if
+        // that fails (a source that is not there leaves the rest recorded).
+        let mut transaction = String::new();
         for refspec in refspecs {
+            if let Some((source, destination)) = refspec.trim_start_matches('+').split_once(':') {
+                transaction.push_str(&format!(
+                    "update {} {source}\n",
+                    self.sent_ref(repo, destination)
+                ));
+            }
+        }
+        let together = !transaction.is_empty()
+            && crate::source::run_git_stdin(
+                &[&store, "update-ref", "--stdin"],
+                transaction.as_bytes(),
+            )
+            .is_ok();
+        for refspec in refspecs.iter().filter(|_| !together) {
             let Some((source, destination)) = refspec.trim_start_matches('+').split_once(':')
             else {
                 continue;
@@ -14430,10 +14610,12 @@ impl BranchManager {
         // that never reaches newgit's remote, even one already pushed
         // somewhere else by plain Git: it has to come out of the history.
         self.refuse_unpublished(&[&record.source.store_ref])?;
-        self.split_instance(&branch.slug, &record.source.head_rev)?;
+        let head = self
+            .split_instance_outcome(&branch.slug, &record.source.head_rev)?
+            .index;
 
         let remote = link.connect(Acting::Workspace(&branch.workspace_path))?;
-        let code = self.publish_code(remote.as_ref(), &binding.project, branch, record)?;
+        let code = self.publish_code(remote.as_ref(), &binding.project, branch, record, head)?;
         let mut record = record.clone();
         record.code = code;
 
@@ -17601,6 +17783,23 @@ fn is_rejected(error: &NewgitError) -> bool {
 /// Where the project repo keeps the `branch` of a tracker in Git (`main`,
 /// `instances/<slug>`): its own refs, so what it composes from is never
 /// borrowed.
+/// A tracker's name, its instance tip, its `main`, and the remote's `main`.
+type TouchedKey = (String, String, String, Option<String>);
+
+/// What [`BranchManager::target_at_origin`] compares: the store's `origin`
+/// URLs (fetch, push, as configured), and each export URL as Git would use
+/// it (`ls-remote --get-url`, so `insteadOf` applied).
+#[derive(Debug)]
+struct OriginSpellings {
+    origins: Vec<String>,
+    urls: BTreeMap<String, Option<String>>,
+}
+
+/// Where the remote's `main` of `tracker` is, as last fetched.
+fn remote_tracker_main(tracker: &str) -> String {
+    format!("refs/newgit/remote/{tracker}/main")
+}
+
 fn local_tracker_ref(tracker: &str, branch: &str) -> String {
     format!("refs/newgit/trackers/{tracker}/{branch}")
 }

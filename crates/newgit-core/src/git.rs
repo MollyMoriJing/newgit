@@ -27,11 +27,92 @@
 //! `// git-locale:` above it, and `tests/git_command_sweep.rs` refuses any
 //! other Git that does not come from here.
 
+//!
+//! Git runs `git maintenance run --auto` after every fetch and commit, and
+//! a push fetches into the project repo eight times. A short-lived newgit
+//! command [`defer_auto_maintenance`]s instead: its Git skips that, and
+//! [`run_deferred_maintenance`] runs it once in each repo it fetched or
+//! committed into, as the command ends (#325). Anything the command did
+//! not get to (it exited early) is the next one's to do: `--auto` decides
+//! from what is in the repo, not from what the last command did.
+
+use std::collections::BTreeSet;
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static DEFERRING: AtomicBool = AtomicBool::new(false);
+
+/// Where a Git that would have run auto-maintenance ran, since
+/// [`defer_auto_maintenance`]: each the arguments that name the repo.
+static DEFERRED: Mutex<BTreeSet<Vec<String>>> = Mutex::new(BTreeSet::new());
 
 /// `git`, with its messages in the C locale.
 pub fn command() -> Command {
     let mut command = Command::new("git");
     command.env("LC_ALL", "C").env_remove("LANGUAGE");
+    if DEFERRING.load(Ordering::Relaxed) {
+        command.args(["-c", "maintenance.auto=false"]);
+    }
     command
+}
+
+/// From now on in this process, Git's auto-maintenance waits for
+/// [`run_deferred_maintenance`].
+pub fn defer_auto_maintenance() {
+    DEFERRING.store(true, Ordering::Relaxed);
+}
+
+/// Note that Git `args` (as given after `git`) may have been one to run
+/// auto-maintenance: a fetch, a commit or a merge, in the repo `-C` or
+/// `--git-dir` names.
+pub fn note_maintenance(args: &[&str]) {
+    if !DEFERRING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut location: Vec<String> = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match *arg {
+            "-C" => {
+                let Some(dir) = rest.next() else { return };
+                location = vec!["-C".to_owned(), (*dir).to_owned()];
+            }
+            "-c" => {
+                rest.next();
+            }
+            "fetch" | "commit" | "merge" | "pull" => break,
+            flag if flag.starts_with("--git-dir=") => location = vec![flag.to_owned()],
+            flag if flag.starts_with('-') => {}
+            _ => return,
+        }
+    }
+    if location.is_empty() {
+        return;
+    }
+    if let Ok(mut deferred) = DEFERRED.lock() {
+        deferred.insert(location);
+    }
+}
+
+/// Run the auto-maintenance deferred since [`defer_auto_maintenance`], once
+/// in each repo, detached as Git detaches its own. A repo gone since (a
+/// scratch repo, removed) is passed over.
+pub fn run_deferred_maintenance() {
+    let deferred = match DEFERRED.lock() {
+        Ok(mut deferred) => std::mem::take(&mut *deferred),
+        Err(_) => return,
+    };
+    for location in deferred {
+        let mut maintenance = Command::new("git");
+        maintenance
+            .env("LC_ALL", "C")
+            .env_remove("LANGUAGE")
+            .args(&location)
+            .args(["maintenance", "run", "--auto", "--quiet", "--detach"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = maintenance.status();
+    }
 }

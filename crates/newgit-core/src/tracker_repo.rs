@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -31,6 +33,40 @@ const FALLBACK_IDENT: [(&str, &str); 4] = [
     ("GIT_COMMITTER_NAME", "newgit"),
     ("GIT_COMMITTER_EMAIL", "newgit@localhost"),
 ];
+
+/// What a pin names, by store and pin ref. A pin is named for its commit
+/// (`pins/<first 12 of the id>`) and only [`TrackerRepo::forget`] removes
+/// one, so the answer holds while this process runs. Asked of a capture's
+/// parent, its seal and its send, one rev was resolved eight times in a
+/// push (#325).
+static PINS: Mutex<BTreeMap<(Utf8PathBuf, String), String>> = Mutex::new(BTreeMap::new());
+
+/// Whether a commit carries a recipients record, by commit id: a commit's
+/// content never changes, so neither does the answer.
+static SEALED: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+/// A commit's tree listing, by commit id, for the commits a command reads
+/// more than once. Small ones only, and only a few.
+static LISTINGS: Mutex<BTreeMap<String, Listing>> = Mutex::new(BTreeMap::new());
+type Listing = BTreeMap<String, (String, String)>;
+const LISTING_LIMIT: usize = 4096;
+const LISTINGS_KEPT: usize = 64;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A full object id, as opposed to a rev or a ref name.
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether a `cat-file --batch-check` line names a commit.
+fn names_commit(line: &str) -> bool {
+    line.split(' ').nth(1) == Some("commit")
+}
 
 /// A tracker's repository: its history, kept in the store's tracker repo
 /// (`.newgit/local/trackers.git`) under `refs/trackers/<tracker>/`.
@@ -113,8 +149,32 @@ impl TrackerRepo {
     /// ciphertext, and whether it holds plaintext is
     /// [`Self::plaintext_in_history`]'s, from every blob.
     fn sealed(&self, commit: &str) -> bool {
-        self.resolve_object(&format!("{commit}:{RECIPIENTS_PATH}"))
-            .is_some()
+        if !is_object_id(commit) {
+            return self
+                .resolve_object(&format!("{commit}:{RECIPIENTS_PATH}"))
+                .is_some();
+        }
+        if let Some(known) = lock(&SEALED).get(commit) {
+            return *known;
+        }
+        // The commit and its record in one read: "no record" is only an
+        // answer for good once the commit is known to be here.
+        let input = format!("{commit}\n{commit}:{RECIPIENTS_PATH}\n");
+        let Ok(answer) = git_stdin(
+            &self.git_dir,
+            &["cat-file", "--batch-check"],
+            &[],
+            input.as_bytes(),
+        ) else {
+            return false;
+        };
+        let mut lines = answer.lines();
+        let here = lines.next().is_some_and(names_commit);
+        let sealed = lines.next().is_some_and(|line| !line.ends_with(" missing"));
+        if here {
+            lock(&SEALED).insert(commit.to_owned(), sealed);
+        }
+        sealed
     }
 
     /// Whether every file of `rev` is an age file encrypted to exactly
@@ -515,6 +575,24 @@ impl TrackerRepo {
         &self,
         commit: &str,
     ) -> Result<std::collections::BTreeMap<String, (String, String)>> {
+        if let Some(known) = lock(&LISTINGS).get(commit) {
+            return Ok(known.clone());
+        }
+        let entries = self.list_tree(commit)?;
+        if is_object_id(commit) && entries.len() <= LISTING_LIMIT {
+            let mut listings = lock(&LISTINGS);
+            if listings.len() >= LISTINGS_KEPT {
+                listings.clear();
+            }
+            listings.insert(commit.to_owned(), entries.clone());
+        }
+        Ok(entries)
+    }
+
+    fn list_tree(
+        &self,
+        commit: &str,
+    ) -> Result<std::collections::BTreeMap<String, (String, String)>> {
         let listing = git(&self.git_dir, &["ls-tree", "-r", "-z", commit])?;
         let mut entries = std::collections::BTreeMap::new();
         for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
@@ -728,7 +806,7 @@ impl TrackerRepo {
     }
 
     pub fn has_rev(&self, rev: &str) -> bool {
-        self.resolve(&self.pin_ref(rev)).is_some()
+        self.commit_for(rev).is_ok()
     }
 
     /// The tree a rev holds: what "same content" compares, now that equal
@@ -1283,11 +1361,18 @@ impl TrackerRepo {
     }
 
     fn commit_for(&self, rev: &str) -> Result<String> {
-        self.resolve(&self.pin_ref(rev))
+        let pin = (self.git_dir.clone(), self.pin_ref(rev));
+        if let Some(commit) = lock(&PINS).get(&pin) {
+            return Ok(commit.clone());
+        }
+        let commit = self
+            .resolve(&pin.1)
             .ok_or_else(|| NewgitError::NoSnapshot {
                 tracker: self.tracker.clone(),
                 rev: rev.to_owned(),
-            })
+            })?;
+        lock(&PINS).insert(pin, commit.clone());
+        Ok(commit)
     }
 
     /// [`Self::commit_for`], or any commit this store has by name or id
@@ -1353,6 +1438,7 @@ impl TrackerRepo {
     /// Forget a rev: drop its pin and its materialized copy. Its objects go
     /// at the next [`prune_unreferenced`] unless a branch still reaches them.
     pub fn forget(&self, rev: &str) -> Result<()> {
+        lock(&PINS).remove(&(self.git_dir.clone(), self.pin_ref(rev)));
         git(&self.git_dir, &["update-ref", "-d", &self.pin_ref(rev)])?;
         let dir = self.checkouts.join(rev);
         if dir.exists() {
@@ -1980,9 +2066,13 @@ fn trimmed(output: &[u8]) -> String {
 }
 
 fn command(git_dir: &Utf8Path, args: &[&str], env: &[(String, String)]) -> Command {
+    let location = format!("--git-dir={git_dir}");
+    let mut noted = vec![location.as_str()];
+    noted.extend_from_slice(args);
+    crate::git::note_maintenance(&noted);
     let mut command = crate::git::command();
     command
-        .arg(format!("--git-dir={git_dir}"))
+        .arg(location)
         .args(args)
         .envs(env.iter().map(|(key, value)| (key, value)));
     command

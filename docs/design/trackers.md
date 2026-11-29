@@ -870,6 +870,18 @@ itself only assigns paths to trackers. The limit, stated plainly: an agent
 can read anything in its workspace, so this prevents accidental leaks, not a
 malicious agent.
 
+The gate walks each commit once, not once per push (#325). A walk that
+passes records its heads (`.git/newgit-scanned`), keyed by everything the
+verdict depends on: the definitions, the paths held encrypted, the mount,
+what the walk was told to leave out (fixed commit ids only, never `--all`
+or a ref name), the repo's shallow commits, and the newgit version. A later
+walk with the same key leaves those heads out, so it judges only commits no
+passed walk has: anything it reaches is either walked or behind a head whose
+whole history passed under the same rules. A changed key is a whole walk; a
+record naming a commit the repo no longer has is dropped and the walk is a
+whole one. It only ever narrows a walk, never answers for a commit nobody
+judged.
+
 **New work only (decided):** root's `main` — the history newgit adopted —
 is exempt, so an old committed `.env` never blocks a first push to a fresh
 remote. A file of a tracker outside Git committed *after* `newgit init` is

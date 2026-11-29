@@ -525,8 +525,7 @@ impl BranchManager {
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         let mut next = vec![tracker.to_owned()];
-        let records = crate::tracker_repo::fork_records(&self.store.paths().tracker_store)
-            .unwrap_or_default();
+        let records = self.recorded_forks();
         while let Some(at) = next.pop() {
             if !seen.insert(at.clone()) {
                 continue;

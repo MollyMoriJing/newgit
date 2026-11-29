@@ -839,7 +839,26 @@ fn relative_to(here: &str, id: &str) -> String {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
+    // One maintenance pass per repo, at the end, in place of Git's after
+    // every fetch: a push fetched into the project repo eight times and ran
+    // it eight times (#325). Not for what runs for long, whose end may be
+    // hours away.
+    let defers = !matches!(
+        cli.command,
+        Command::Serve(_) | Command::Run(_) | Command::Start { .. } | Command::Stop { .. }
+    );
+    if defers {
+        newgit_core::git::defer_auto_maintenance();
+    }
+    let result = dispatch(cli.command);
+    if defers {
+        newgit_core::git::run_deferred_maintenance();
+    }
+    result
+}
+
+fn dispatch(command: Command) -> Result<()> {
+    match command {
         Command::Init(args) => init(args),
         Command::Spawn(args) => spawn(args),
         Command::Status { name, path, json } => status(name.as_deref(), path, json),

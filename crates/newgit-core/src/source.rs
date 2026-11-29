@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -502,6 +502,46 @@ impl GitSource {
         self.git(&["update-ref", "-d", name]).map(|_| ())
     }
 
+    /// Each of `names` (full ref names) that exists, with the commit it
+    /// names: one `for-each-ref` for all of them, where [`Self::ref_rev`]
+    /// is one `rev-parse` each. A ref that names something other than a
+    /// commit, or a tag of one, is left out.
+    pub fn ref_revs(&self, names: &[String]) -> Result<BTreeMap<String, String>> {
+        if names.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut args = vec![
+            "for-each-ref",
+            "--format=%(objectname) %(objecttype) %(*objectname) %(*objecttype) %(refname)",
+        ];
+        args.extend(names.iter().map(String::as_str));
+        let listing = self.git(&args)?;
+        let wanted: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let mut found = BTreeMap::new();
+        for line in listing.lines() {
+            let mut fields = line.splitn(5, ' ');
+            let (Some(oid), Some(kind), Some(peeled), Some(peeled_kind), Some(name)) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
+                continue;
+            };
+            if !wanted.contains(name) {
+                continue;
+            }
+            let commit = match (kind, peeled_kind) {
+                ("commit", _) => oid,
+                ("tag", "commit") => peeled,
+                _ => continue,
+            };
+            found.insert(name.to_owned(), commit.to_owned());
+        }
+        Ok(found)
+    }
+
     /// Resolve a ref to a commit, when it exists.
     pub fn ref_rev(&self, name: &str) -> Option<String> {
         self.git(&[
@@ -696,6 +736,47 @@ impl GitSource {
         }
     }
 
+    /// The workspace's `remote.*` configuration, each key with its values.
+    /// Read once, so [`Self::set_remote_config`] writes only what differs:
+    /// every push routes the same remotes again (#325).
+    pub fn remote_config(workspace: &Utf8Path) -> BTreeMap<String, Vec<String>> {
+        let listing = run_git(&[
+            "-C",
+            workspace.as_str(),
+            "config",
+            "-z",
+            "--get-regexp",
+            "^remote\\.",
+        ])
+        .unwrap_or_default();
+        let mut config: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            config
+                .entry(key.to_owned())
+                .or_default()
+                .push(value.to_owned());
+        }
+        config
+    }
+
+    /// `git config <key> <value>` in `workspace`, unless `known` (what
+    /// [`Self::remote_config`] read) has exactly that already.
+    pub fn set_remote_config(
+        workspace: &Utf8Path,
+        known: &BTreeMap<String, Vec<String>>,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        if known
+            .get(key)
+            .is_some_and(|values| values.len() == 1 && values[0] == value)
+        {
+            return Ok(());
+        }
+        run_git(&["-C", workspace.as_str(), "config", key, value]).map(drop)
+    }
+
     /// Point a workspace's `origin` at the real remote for everything but
     /// pushing, and send its pushes to `outbox` through `receive_pack` —
     /// the command Git runs on the receiving side. `fetch_url` is `None`
@@ -707,9 +788,9 @@ impl GitSource {
         outbox: &Utf8Path,
         receive_pack: &str,
     ) -> Result<()> {
-        let config = |key: &str, value: &str| {
-            run_git(&["-C", workspace.as_str(), "config", key, value]).map(|_| ())
-        };
+        let known = Self::remote_config(workspace);
+        let config =
+            |key: &str, value: &str| Self::set_remote_config(workspace, &known, key, value);
         if let Some(url) = fetch_url {
             config("remote.origin.url", url)?;
         }
@@ -1869,7 +1950,20 @@ impl GitSource {
         // fetch that deepens takes the stepped-fetch lock, as each band
         // does, so it waits out another stepped fetch, or a `gc`, rather
         // than meet its `shallow.lock`.
+        let before = crate::snapshots::shallow_commits(location)?;
         let shallow = left_shallow(location)?;
+        // A fetch that left `shallow` as it was, and wrote no snapshot ref,
+        // leaves the answer as it was too: asked again, it would be the
+        // same `for-each-ref` over the same refs.
+        let writes_snapshots = refspecs
+            .iter()
+            .any(|refspec| writes_under(refspec, crate::snapshots::SNAPSHOT_REFS));
+        let left_after = || -> Result<bool> {
+            if !writes_snapshots && crate::snapshots::shallow_commits(location)? == before {
+                return Ok(shallow);
+            }
+            left_shallow(location)
+        };
         let mut held = if shallow {
             Some(steps_lock(location, None)?)
         } else {
@@ -1883,7 +1977,7 @@ impl GitSource {
         let mut tries = WHOLE_FETCH_BACKOFF.iter();
         let mut started = loop {
             match fetch(opening) {
-                Ok(()) if !left_shallow(location)? => return Ok(()),
+                Ok(()) if !left_after()? => return Ok(()),
                 Ok(()) => break true,
                 Err(error) if dropped(&error) => match tries.next() {
                     Some(wait) => std::thread::sleep(*wait),
@@ -2136,6 +2230,17 @@ const TEMPLATE_CARRY_NAMESPACE: &str = "refs/newgit-template";
 /// How many times one commit the remote keeps dropping is pushed again, after
 /// its large files went ahead, before the push gives up.
 const DROPPED_RETRIES: usize = 3;
+
+/// Whether fetching `refspec` may write a ref under `prefix`.
+fn writes_under(refspec: &str, prefix: &str) -> bool {
+    let Some((_, destination)) = refspec.split_once(':') else {
+        return false;
+    };
+    match destination.split_once('*') {
+        Some((fixed, _)) => fixed.starts_with(prefix) || prefix.starts_with(fixed),
+        None => destination.starts_with(prefix),
+    }
+}
 
 /// Where large files are sent ahead of the commit that brings them.
 const FILES_REF: &str = "refs/heads/newgit-staging-files";
@@ -2404,6 +2509,7 @@ pub fn merge_commits(
 }
 
 pub fn run_git_env(args: &[&str], env: &[(String, String)]) -> Result<String> {
+    crate::git::note_maintenance(args);
     let output = crate::git::command()
         .args(args)
         .envs(env.iter().map(|(key, value)| (key, value)))

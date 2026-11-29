@@ -16,8 +16,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
+use std::sync::Mutex;
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::compose;
 use crate::error::{NewgitError, Result};
@@ -35,26 +36,65 @@ pub struct Source {
 }
 
 /// The commits in `location`'s `shallow` file. Empty for a repo that is not
-/// shallow, which costs one `rev-parse`.
+/// shallow.
+///
+/// Read from the file itself, every time: a fetch deepens it, so its
+/// contents are never remembered. Only where the file lives is, once per
+/// location per process, since a repo's Git directory does not move under
+/// a running newgit. The stepped fetch asks this after every band, and an
+/// operation asks it before every fetch, so it is the most repeated
+/// question newgit put to Git (#325).
 pub fn shallow_commits(location: &[&str]) -> Result<BTreeSet<String>> {
-    let git = |extra: &[&str]| {
-        let mut args = location.to_vec();
-        args.extend_from_slice(extra);
-        run_git_env(&args, &[])
-    };
-    if git(&["rev-parse", "--is-shallow-repository"])?.trim() != "true" {
-        return Ok(BTreeSet::new());
+    let file = shallow_file(location)?;
+    match std::fs::read_to_string(&file) {
+        Ok(text) => Ok(text.lines().map(ToOwned::to_owned).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(source) => Err(NewgitError::io(&file, source)),
     }
-    let file = git(&[
+}
+
+/// Where `location`'s `shallow` file is, whether or not it exists.
+fn shallow_file(location: &[&str]) -> Result<Utf8PathBuf> {
+    static KNOWN: Mutex<BTreeMap<Vec<String>, Utf8PathBuf>> = Mutex::new(BTreeMap::new());
+    let key: Vec<String> = location.iter().map(|part| (*part).to_owned()).collect();
+    if let Some(file) = KNOWN.lock().ok().and_then(|known| known.get(&key).cloned()) {
+        return Ok(file);
+    }
+    let mut args = location.to_vec();
+    args.extend([
         "rev-parse",
         "--path-format=absolute",
         "--git-path",
         "shallow",
-    ])?;
-    let file = file.trim();
-    let text = std::fs::read_to_string(file)
-        .map_err(|source| NewgitError::io(Utf8Path::new(file), source))?;
-    Ok(text.lines().map(ToOwned::to_owned).collect())
+    ]);
+    let file = Utf8PathBuf::from(run_git_env(&args, &[])?.trim());
+    // Remembered only when the file is the location's own: a directory not
+    // yet a repo answers for whatever repo encloses it, and stops doing so
+    // once it is one.
+    if owned_by(&file, location)
+        && let Ok(mut known) = KNOWN.lock()
+    {
+        known.insert(key, file.clone());
+    }
+    Ok(file)
+}
+
+/// Whether `file` lies inside the directory `location` names (`-C <dir>` or
+/// `--git-dir=<dir>`), symlinks resolved.
+fn owned_by(file: &Utf8Path, location: &[&str]) -> bool {
+    let dir = match location {
+        ["-C", dir] => *dir,
+        [flag] => match flag.strip_prefix("--git-dir=") {
+            Some(dir) => dir,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let real = |path: &Utf8Path| std::fs::canonicalize(path).ok();
+    match (real(Utf8Path::new(dir)), file.parent().and_then(real)) {
+        (Some(dir), Some(parent)) => parent.starts_with(dir),
+        _ => false,
+    }
 }
 
 /// Whether `location` is shallow for a reason other than snapshots: a
