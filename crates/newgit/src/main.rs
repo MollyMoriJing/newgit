@@ -4272,7 +4272,13 @@ fn push_pre_receive(instance: &str) -> Result<()> {
                         exported.withheld.join(", ")
                     )
                 };
-                let next = if !export.gh_resolved {
+                let next = if !export.holds_work {
+                    // Only here from an earlier push: brought up to date with
+                    // a branch whose work there was taken away.
+                    "nothing of this push ships there now, so it is no place for a pull \
+                     request"
+                        .to_owned()
+                } else if !export.gh_resolved {
                     // `gh` resolves no target here: the work belongs to
                     // several, so each is named.
                     format!(
