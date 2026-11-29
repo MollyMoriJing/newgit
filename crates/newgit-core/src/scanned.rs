@@ -24,6 +24,9 @@
 //! a walk refuses changes). Any of them changing is a different key, so the
 //! next scan is a whole one.
 //!
+//! A repo whose history grafts rewrite (`info/grafts`, `GIT_GRAFT_FILE`) is
+//! never recorded: what a walk reaches there is what the grafts say today.
+//!
 //! Only walks named plainly are recorded: full commit ids and `refs/…`
 //! names, and `--not` before what is left out. Rev syntax can leave history
 //! out without `--not` (`X^!`, `A..B`), and a walk that left history out
@@ -50,7 +53,7 @@ const KEEP_PER_KEY: usize = 32;
 const KEEP: usize = 256;
 
 /// The rules a scan of `rev_list` in `repo` judges by, as a key; `None`
-/// when the scan cannot be recorded: a rev is anything but a full commit id
+/// when the scan cannot be recorded: the history is grafted, a rev is anything but a full commit id
 /// or a plain `refs/…` name (rev syntax can leave history out), what it
 /// excludes is not fixed commits (`--all`, a ref name), or it reads objects
 /// from somewhere else (`env`).
@@ -62,7 +65,7 @@ pub fn key(
     held: &HeldSealed,
     mount: Option<&Utf8Path>,
 ) -> Option<String> {
-    if !env.is_empty() {
+    if !env.is_empty() || grafted(repo) {
         return None;
     }
     let mut excluding = false;
@@ -158,6 +161,21 @@ pub fn record(repo: &Utf8Path, key: &str, heads: &[String]) {
 pub fn forget(repo: &Utf8Path) {
     if let Some(file) = file(repo) {
         let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Whether `repo`'s history is rewritten by grafts (`info/grafts`, or a file
+/// `GIT_GRAFT_FILE` names): what a walk reaches then is what the grafts say
+/// today, and a head it passed may have history behind it no walk saw once
+/// they change. Such a walk is judged, never recorded.
+fn grafted(repo: &Utf8Path) -> bool {
+    if std::env::var_os("GIT_GRAFT_FILE").is_some() {
+        return true;
+    }
+    match crate::local_refs::git_dir_of(repo) {
+        Some(git_dir) => git_dir.join("info/grafts").exists(),
+        // Not a repo newgit can read as one: never recorded.
+        None => true,
     }
 }
 

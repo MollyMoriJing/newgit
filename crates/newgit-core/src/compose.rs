@@ -2730,10 +2730,21 @@ fn find_outside_git_walk(
 /// - It ends with `--`, so every argument is a revision: one that names
 ///   nothing (a ref since deleted) is an error, never a path that limits
 ///   the walk to one file.
+/// - `--no-replace-objects`: the walk judges the objects a push sends.
+///   `git log` follows `refs/replace/*` (and `GIT_REPLACE_REF_BASE`), and
+///   `git push` packs the originals, so a commit replaced by a copy without
+///   its `.env` would pass, and be recorded as passed, while the `.env` went
+///   out. (Grafts, which a push honours too, keep a walk from being
+///   recorded: [`crate::scanned::key`].)
+/// - `i18n.logOutputEncoding=UTF-8`: in UTF-16 or UTF-32 no walk could be
+///   read, and nothing could be pushed.
 fn outgoing_walk<'a>(merges: &'a str, rev_list: &[&'a str], passed: &'a [String]) -> Vec<&'a str> {
     let mut args = vec![
+        "--no-replace-objects",
         "-c",
         "log.diffMerges=separate",
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
         "log",
         "--no-show-signature",
         "--no-color",
@@ -2836,7 +2847,7 @@ fn is_commit_id(text: &str) -> bool {
 /// record of passed walks ([`crate::scanned`]). Raise it with any change to
 /// the verdict: what a walk lists, how its output is read, or what a path
 /// is judged by. A record made under older rules then stands for nothing.
-pub const SCAN_RULES: u32 = 3;
+pub const SCAN_RULES: u32 = 4;
 
 /// What [`scan_outgoing`] found: the first commit, in `git log` order, to
 /// add or change a path held encrypted here, and the first to add or change

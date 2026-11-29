@@ -882,9 +882,12 @@ commit in the walk's output is marked by two empty fields, which no path
 can produce, so no file's name can pass for a commit that passed. Nothing in
 the developer's configuration changes what the walk lists: merges are diffed
 against each parent whatever `log.diffMerges` says (`off` would print nothing
-for a merge), signatures, color, external diffs and textconv are off, and the
-arguments end with `--`, so a ref that names nothing is an error rather than a
-path that narrows the walk to one file. A later
+for a merge), signatures, color, external diffs and textconv are off, output
+is UTF-8 whatever `i18n.logOutputEncoding` says, and the arguments end with
+`--`, so a ref that names nothing is an error rather than a path that narrows
+the walk to one file. It judges the objects a push sends: replace refs
+(`git replace`), which `git log` follows and `git push` does not, are ignored,
+and a repo whose history grafts rewrite is judged but never recorded. A later
 walk with the same key leaves those heads out, so it judges only commits no
 passed walk has: anything it reaches is either walked or behind a head whose
 whole history passed under the same rules. A changed key is a whole walk; a
