@@ -524,8 +524,9 @@ it, so `undo` on this machine still restores it.
 
 Export targets with `branches = true` ride the same push: the instance's
 branch is exported to each target that ships a tracker its work touched,
-and to no other (a target it changed nothing of would get a branch of its
-`main` again, #495; a tracker the instance dropped is never touched), and
+and to each that holds the branch from an earlier push (so a reset reaches
+it), and to no other (a target it changed nothing of would get a branch of
+its `main` again, #495), and
 on a newgit remote the target is a workspace remote, the one `gh` resolves
 when the work belongs to it alone, so `gh pr create` opens a pull request
 there. Work that spans several targets goes to each, `gh` resolves none, and

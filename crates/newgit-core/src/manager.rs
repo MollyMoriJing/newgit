@@ -1396,6 +1396,10 @@ pub struct BranchExport {
     /// `gh` in the workspace resolves to this target, so `gh pr create`
     /// needs no `-R`. False when the work belongs to more than one target.
     pub gh_resolved: bool,
+    /// The work ships here. False for a target that only holds this branch
+    /// from an earlier push (the work there was reset away), which is
+    /// brought up to date but is no place for a pull request.
+    pub holds_work: bool,
     pub result: std::result::Result<BranchExported, String>,
 }
 
@@ -5472,17 +5476,15 @@ impl BranchManager {
     /// commit for every view commit, moving its pins when the work was in a
     /// child, so it counts only when its own files changed.
     ///
-    /// Never one the instance dropped: its workspace has none of its files,
-    /// so its branch is only ever where the instance's base pinned it. That
-    /// pin can be ahead of this machine's `main` of the tracker (root's
-    /// `main` moved it on the remote, a mirror pull), which read as work and
-    /// exported a branch of nothing to its target (#495). For the same
-    /// reason, a branch the remote's `main` already has is not work either.
+    /// A branch the remote's `main` already has is not work: this machine's
+    /// `main` of the tracker can lag it (root's `main` moved the pin on the
+    /// remote, a mirror pull), and that read as work, exporting a branch of
+    /// nothing to the tracker's target (#495). Nor is a dropped tracker's
+    /// branch still where the instance started ([`Self::dropped_where_it_started`]).
     fn touched_trackers(&self, branch: &BranchInstance) -> Vec<String> {
         let instance = format!("instances/{}", branch.slug);
         self.carved_definitions()
             .into_iter()
-            .filter(|definition| !branch.dropped.contains(&definition.name))
             .filter(|definition| {
                 let Ok(tip) = self
                     .source
@@ -5519,6 +5521,9 @@ impl BranchManager {
                 {
                     return false;
                 }
+                if self.dropped_where_it_started(branch, &definition.name, &tip) {
+                    return false;
+                }
                 if !definition.owns_everything() {
                     return true;
                 }
@@ -5531,6 +5536,36 @@ impl BranchManager {
             })
             .map(|definition| definition.name)
             .collect()
+    }
+
+    /// Whether `tracker` is one `branch` dropped whose branch, at `tip`, is
+    /// still where the instance started: at (or behind) the tracker's pin in
+    /// the root commit of the instance's base. That is the #495 case, a pin
+    /// ahead of this machine's `main`, with no work of the instance's in it.
+    /// Not every dropped tracker: `tracker drop` keeps the history, and is
+    /// allowed once the work is committed, so a tracker changed and then
+    /// dropped is still work that goes to its target. No network: false
+    /// whenever the base or its root commit cannot be read here.
+    fn dropped_where_it_started(&self, branch: &BranchInstance, tracker: &str, tip: &str) -> bool {
+        if !branch.dropped.contains(tracker) {
+            return false;
+        }
+        let Some(base) = &branch.base_rev else {
+            return false;
+        };
+        let project = &self.store.paths().project_root;
+        let Ok(Some((_, root))) = crate::compose::read_root(project, base) else {
+            return false;
+        };
+        let pin = (|| -> Result<Option<String>> {
+            let mut objects = crate::objects::Objects::open(project)?;
+            let tree = objects.commit(&root)?.tree;
+            Ok(crate::compose::pins_in(&mut objects, &tree)?.remove(tracker))
+        })();
+        let Ok(Some(pin)) = pin else {
+            return false;
+        };
+        self.source.is_ancestor(tip, &pin).unwrap_or(false)
     }
 
     /// Which `branches = true` targets this instance's work belongs to: the
@@ -11320,12 +11355,29 @@ impl BranchManager {
                     url: String::new(),
                     repo: String::new(),
                     gh_resolved: false,
+                    holds_work: false,
                     branch: branch.source_ref.clone(),
                     result: Err(error.to_string()),
                 }];
             }
         };
         let routing = self.route_branch(branch, &targets);
+        // Where the work goes, and wherever newgit has put this branch
+        // before: a reset (and force-push) that took the work away still has
+        // to reach a target holding the old branch, or a pull request there
+        // could merge what was discarded. A target never exported to has no
+        // record, so a branch of nothing still goes nowhere (#495).
+        let mut exporting = routing.exporting.clone();
+        for target in targets.iter().filter(|target| target.branches) {
+            if !exporting.iter().any(|known| known.name == target.name)
+                && self
+                    .source
+                    .rev_parse(&pushed_branch_ref(&target.name, &branch.slug))
+                    .is_ok()
+            {
+                exporting.push(target);
+            }
+        }
         // What `head` was split into when the caller says, the instance's
         // tracker branches otherwise.
         let from_branches = split.is_none();
@@ -11333,7 +11385,7 @@ impl BranchManager {
         for definition in self
             .carved_definitions()
             .into_iter()
-            .filter(|_| from_branches && !routing.exporting.is_empty())
+            .filter(|_| from_branches && !exporting.is_empty())
         {
             let commit = [format!("instances/{}", branch.slug), "main".to_owned()]
                 .iter()
@@ -11346,8 +11398,7 @@ impl BranchManager {
                 list.insert(definition.name.clone(), commit);
             }
         }
-        let exports: Vec<BranchExport> = routing
-            .exporting
+        let exports: Vec<BranchExport> = exporting
             .iter()
             .map(|target| {
                 let result = (|| {
@@ -11401,6 +11452,10 @@ impl BranchManager {
                     url: target.push_url(),
                     repo: target.url.clone(),
                     gh_resolved: routing.resolved == Some(target.name.as_str()),
+                    holds_work: routing
+                        .exporting
+                        .iter()
+                        .any(|known| known.name == target.name),
                     branch: branch.source_ref.clone(),
                     result: result.map_err(|error| error.to_string()),
                 }

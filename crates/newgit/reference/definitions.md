@@ -2635,8 +2635,12 @@ that gap:
   target's `url` (`gh` takes `github.com/<owner>/<repo>` as it is). Before any work, and when no target ships a tracker the
   work touched, no target takes the branch (it would be the target's `main`
   again, and a pull request of it empty), and `gh` resolves the target only
-  if it is the sole one. A tracker the instance dropped is never work of
-  its, wherever its pin is.
+  if it is the sole one. A tracker dropped at the pin the instance started
+  from is not work, wherever that pin is; one changed and then dropped
+  (`tracker drop` keeps the history) still is. A target that already holds
+  the branch from an earlier push gets it again however the work changed,
+  so a reset and force-push takes the discarded work off it too; the push
+  then says it is no place for a pull request.
 - **Pushing to the target's remote directly is refused**, naming `git push
   origin`: it would skip the checkpoint and could carry trackers the target
   withholds.
