@@ -17,10 +17,12 @@
 //!   object it cannot find has it scan the pack directory again. What it
 //!   reads once, when it starts, it never reads again: config, the index,
 //!   `objects/info/alternates`, and the packs it has open, which stay
-//!   readable after a `gc` deletes them. So names that read the index
-//!   (`:path`) or config (`@{upstream}`) are left to a new Git, and the
-//!   `cat-file` is started again after anything that can delete objects
-//!   ([`pruned`]) and after newgit writes alternates itself
+//!   readable after any process deletes them. So names that read the index
+//!   (`:path`) or config (`@{upstream}`) are left to a new Git; the
+//!   `cat-file` watches the repository's `objects/pack` ([`Packs`]) and is
+//!   started again once a pack it could have open is gone, whoever removed
+//!   it (a `gc` newgit ran, one a hook ran, another process's); and it is
+//!   started again after newgit writes alternates itself
 //!   ([`wrote_outside_git`]).
 //! - **The answer Git gave last time**, for a read repeated with no write in
 //!   between: `for-each-ref`, `show-ref`, `config --get…`, `rev-list` and
@@ -44,11 +46,18 @@
 //!   --git-path`, `--show-object-format`), kept while the directory is the
 //!   same one.
 //!
-//! What another process does to a repository while this one runs is seen
-//! as before: a read that was not kept asks Git, and the `cat-file` reads
-//! what is on disk. Only a read this command already made, repeated with no
-//! write of its own in between, gives the earlier answer; a command cannot
-//! tell that apart from the other process having come a moment later.
+//! What another process does to a repository while this one runs:
+//!
+//! - Refs and objects it adds are seen by every read the `cat-file`
+//!   answers, and by every read not kept.
+//! - Objects it deletes are read as gone: a pack it removes restarts the
+//!   `cat-file` and drops what was read from packs, and an object read
+//!   while loose is checked to be on disk still. Objects borrowed through
+//!   alternates are not watched: their repository's packs are not looked at.
+//! - A read this command already made and repeats, with nothing written and
+//!   no lock another process takes taken in between, gives the earlier
+//!   answer: a listing, a config value, a `rev-list`. A command cannot tell
+//!   that apart from the other process having come a moment later.
 //!
 //! `newgit serve` and the other long-running commands never call
 //! [`answer_reads`]: what they read must be read when they read it.
@@ -69,34 +78,6 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Writes under way right now.
 static WRITING: AtomicUsize = AtomicUsize::new(0);
-/// Moves at the start and the end of every Git that can delete objects.
-static PRUNING: AtomicU64 = AtomicU64::new(0);
-
-/// Git commands that can delete objects from a repository, and those that
-/// run hooks, which can run anything: a local push runs the other
-/// repository's `pre-receive` (newgit's own, for an outbox); a commit, a
-/// checkout or a merge the developer's.
-const PRUNES: &[&str] = &[
-    "gc",
-    "prune",
-    "prune-packed",
-    "repack",
-    "maintenance",
-    "am",
-    "checkout",
-    "cherry-pick",
-    "clone",
-    "commit",
-    "merge",
-    "pull",
-    "push",
-    "rebase",
-    "receive-pack",
-    "revert",
-    "send-pack",
-    "switch",
-    "worktree",
-];
 
 /// Long-running processes this command started and left running (a
 /// resource's server): from the first, nothing is answered here again.
@@ -151,7 +132,6 @@ pub fn lock_taken() {
 pub fn lingering() {
     LINGERING.fetch_add(1, Ordering::SeqCst);
     GENERATION.fetch_add(1, Ordering::SeqCst);
-    PRUNING.fetch_add(1, Ordering::SeqCst);
     lock(&SESSIONS).clear();
     lock(&KEPT).clear();
     lock(&ANCESTRY).clear();
@@ -170,41 +150,32 @@ pub fn wrote_outside_git(dir: &str) {
 /// Objects newgit puts in place itself, without a Git: a write, until it
 /// drops.
 pub fn writing_objects() -> Writing {
-    WRITING.fetch_add(1, Ordering::SeqCst);
-    GENERATION.fetch_add(1, Ordering::SeqCst);
-    Writing { prunes: false }
+    Writing::start()
 }
 
 /// A write under way: from [`Writing::begin`] until it drops, no answer is
-/// kept, and each kept before is old.
+/// kept, and each kept before is old. Whether it deleted objects (itself,
+/// or a hook it ran: `reference-transaction` runs on every ref update) is
+/// not guessed from what it is: [`Packs`] sees a removed pack, and an
+/// object read while loose is looked for again.
 #[derive(Debug)]
-pub struct Writing {
-    /// It can delete objects: [`pruned`] moves too.
-    prunes: bool,
-}
+pub struct Writing(());
 
 impl Writing {
     /// `Some` unless Git `args` (as given after `git`) is a read.
     pub fn begin(args: &[String]) -> Option<Writing> {
-        if is_read(args) {
-            return None;
-        }
-        // Not knowing what it runs is not knowing it keeps every object.
-        let prunes = subcommand(args).is_none_or(|(command, _)| PRUNES.contains(&command));
+        (!is_read(args)).then(Writing::start)
+    }
+
+    fn start() -> Writing {
         WRITING.fetch_add(1, Ordering::SeqCst);
         GENERATION.fetch_add(1, Ordering::SeqCst);
-        if prunes {
-            PRUNING.fetch_add(1, Ordering::SeqCst);
-        }
-        Some(Writing { prunes })
+        Writing(())
     }
 }
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        if self.prunes {
-            PRUNING.fetch_add(1, Ordering::SeqCst);
-        }
         GENERATION.fetch_add(1, Ordering::SeqCst);
         WRITING.fetch_sub(1, Ordering::SeqCst);
     }
@@ -212,18 +183,76 @@ impl Drop for Writing {
 
 /// A process other than Git that newgit started and waits for (a
 /// resource's hook, a ready check, another newgit): it may run any Git, so
-/// until it drops it is a write that may delete objects.
+/// until it drops it is a write.
 pub fn foreign() -> Writing {
-    WRITING.fetch_add(1, Ordering::SeqCst);
-    GENERATION.fetch_add(1, Ordering::SeqCst);
-    PRUNING.fetch_add(1, Ordering::SeqCst);
-    Writing { prunes: true }
+    Writing::start()
 }
 
-/// How many times a Git that can delete objects (`gc`, `prune`) started or
-/// ended: an object read before it moved may be gone.
-pub fn pruned() -> u64 {
-    PRUNING.load(Ordering::SeqCst)
+/// The packs in a repository's `objects/pack`, as a long-lived `cat-file`
+/// or what was read through one first saw them: still all there means
+/// everything read from them is still there. A `gc` or `repack` by anyone
+/// removes packs; a fetch only adds them. One `stat` per look; the
+/// directory is listed again only when it changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packs {
+    dir: std::path::PathBuf,
+    stamp: Option<(u64, i64, i64)>,
+    names: std::collections::BTreeSet<std::ffi::OsString>,
+}
+
+impl Packs {
+    /// The packs of the repository at `dir` (a work tree or a Git
+    /// directory), now.
+    pub fn of(dir: &str) -> Packs {
+        let dir = std::path::Path::new(dir);
+        let dot_git = dir.join(".git/objects/pack");
+        Packs::in_dir(if dot_git.is_dir() {
+            dot_git
+        } else {
+            dir.join("objects/pack")
+        })
+    }
+
+    /// The packs in `objects/pack` directory `dir`, now.
+    pub fn in_dir(dir: std::path::PathBuf) -> Packs {
+        let stamp = Packs::stamp(&dir);
+        let names = Packs::names(&dir);
+        Packs { dir, stamp, names }
+    }
+
+    fn stamp(dir: &std::path::Path) -> Option<(u64, i64, i64)> {
+        std::fs::metadata(dir)
+            .ok()
+            .map(|meta| (meta.ino(), meta.mtime(), meta.mtime_nsec()))
+    }
+
+    fn names(dir: &std::path::Path) -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".pack"))
+            .collect()
+    }
+
+    /// Whether every pack seen before is there still. Packs only added are
+    /// taken in, so the next look is one `stat` again.
+    pub fn kept(&mut self) -> bool {
+        // Stamped before listing: a change after the listing moves the
+        // stamp past this one, and is looked at next time.
+        let now = Packs::stamp(&self.dir);
+        if now == self.stamp {
+            return true;
+        }
+        let names = Packs::names(&self.dir);
+        if !self.names.is_subset(&names) {
+            return false;
+        }
+        self.stamp = now;
+        self.names = names;
+        true
+    }
 }
 
 /// The generation now, if no write is under way: an answer asked from here
@@ -665,7 +694,7 @@ fn merge_base(
     }
     // Ids of commits, and both here now: Git peels a tag's id to its commit,
     // which a merge base of the two then names in place of the tag, and has
-    // nothing to say of a commit a `gc` deleted.
+    // nothing to say of a commit deleted since.
     let commits = with_session(read, |session| {
         let commit = |found: Found| matches!(found, Found::Object { kind, .. } if kind == "commit");
         Ok(commit(session.info(a)?) && commit(session.info(b)?))
@@ -851,10 +880,9 @@ pub struct Session {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     identity: Option<Identity>,
-    /// [`pruned`] when it started: the packs it holds open stay readable
-    /// after a `gc` deletes them, so once that has moved it is started
-    /// again.
-    pruned: u64,
+    /// The packs there when it started: one it holds open stays readable
+    /// after it is deleted, so once one is gone it is started again.
+    packs: Option<Packs>,
 }
 
 impl std::fmt::Debug for Session {
@@ -873,7 +901,6 @@ impl Session {
     /// A `cat-file` in the repository Git `location` (`-C <dir>` or
     /// `--git-dir=<dir>`, with any `-c`) names.
     pub fn start(location: &[String]) -> std::io::Result<Session> {
-        let pruned = pruned();
         let mut child = super::command()
             .args(location)
             .args(["cat-file", &format!("--batch-command={FORMAT}")])
@@ -888,7 +915,7 @@ impl Session {
             stdin,
             stdout,
             identity: None,
-            pruned,
+            packs: None,
         })
     }
 
@@ -918,10 +945,18 @@ impl Session {
         Err(broken("an answer cat-file does not give"))
     }
 
-    /// Whether it still reads what a new `cat-file` would: no `gc` or
-    /// `prune` has run since it started.
-    pub fn current(&self) -> bool {
-        self.pruned == pruned()
+    /// [`Self::start`], watching `packs` (looked at before it starts, so
+    /// nothing it could open goes unseen).
+    pub fn watching(location: &[String], packs: Packs) -> std::io::Result<Session> {
+        let mut session = Session::start(location)?;
+        session.packs = Some(packs);
+        Ok(session)
+    }
+
+    /// Whether it still reads what a new `cat-file` would: every pack it
+    /// could have open is still there.
+    pub fn current(&mut self) -> bool {
+        self.packs.as_mut().is_none_or(Packs::kept)
     }
 
     /// What `name` is in the repository now.
@@ -985,7 +1020,7 @@ static SESSIONS: LazyLock<Mutex<HashMap<Vec<String>, Session>>> = LazyLock::new(
 
 /// `ask` of the long-lived `cat-file` in `read`'s repository, started if
 /// it is not yet, or again if the repository at that path is another one
-/// now or something that can delete objects ran since it started. `None` when it cannot be asked (the repository is gone, the
+/// now or a pack it could have open is gone. `None` when it cannot be asked (the repository is gone, the
 /// `cat-file` ended): the caller asks Git its own way.
 fn with_session<R>(
     read: &Read<'_>,
@@ -1006,13 +1041,13 @@ pub fn shared<R>(
     let here = identity(dir)?;
     let mut sessions = lock(&SESSIONS);
     if sessions
-        .get(location)
+        .get_mut(location)
         .is_some_and(|session| session.identity != Some(here) || !session.current())
     {
         sessions.remove(location);
     }
     if !sessions.contains_key(location) {
-        let mut session = Session::start(location).ok()?;
+        let mut session = Session::watching(location, Packs::of(dir)).ok()?;
         session.identity = Some(here);
         sessions.insert(location.to_vec(), session);
     }
@@ -1080,24 +1115,6 @@ mod tests {
             "-C /r",
         ] {
             assert!(!is_read(&args(write)), "{write}");
-        }
-    }
-
-    #[test]
-    fn what_can_delete_objects_or_run_hooks_prunes() {
-        for (line, prunes) in [
-            ("-C /r gc --prune=now", true),
-            ("-C /r push /o refs/heads/x", true),
-            ("-C /r commit -q -m x", true),
-            ("-C /r checkout -q x", true),
-            ("-C /r merge --ff-only x", true),
-            ("clone -q /a /b", true),
-            ("-C /r", true),
-            ("-C /r update-ref refs/x abc", false),
-            ("-C /r fetch -q /o x", false),
-        ] {
-            let writing = Writing::begin(&args(line)).expect("a write");
-            assert_eq!(writing.prunes, prunes, "{line}");
         }
     }
 
