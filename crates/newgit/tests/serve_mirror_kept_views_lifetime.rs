@@ -147,7 +147,11 @@ fn probe(server: &Server, token: &str, commit: &str, delivery: &str) -> Value {
 
 /// The fault file the server in [`setup`] was started with.
 fn faults_of(server: &Server) -> Utf8PathBuf {
-    server.data.parent().expect("the server's data is in its temp").join("faults")
+    server
+        .data
+        .parent()
+        .expect("the server's data is in its temp")
+        .join("faults")
 }
 
 fn setup(temp: &Utf8Path) -> (Github, Server, Utf8PathBuf, String, Utf8PathBuf) {
