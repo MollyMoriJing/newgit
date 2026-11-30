@@ -123,7 +123,20 @@ fn t3_event(commit: &str) -> String {
 /// An event naming `commit`, which the mirror does not have: its pull
 /// composes `main`'s pin (its views come first) and is refused, so `main`
 /// does not move. How it ended.
+///
+/// Exports are held before they say a refusal is over (`hold-export-over`)
+/// while it is read: an export finishing after the pull would otherwise
+/// clear the refusal from `/state` before this sees it.
 fn probe(server: &Server, token: &str, commit: &str, delivery: &str) -> Value {
+    struct Held(Utf8PathBuf);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "");
+        }
+    }
+    let faults = faults_of(server);
+    std::fs::write(&faults, "hold-export-over\n").expect("arm");
+    let _held = Held(faults);
     let (status, answer) = deliver(server, "push", delivery, &t3_event(commit));
     assert_eq!(status, 202, "{answer}");
     let done = pulls_done(server, token);
@@ -132,9 +145,21 @@ fn probe(server: &Server, token: &str, commit: &str, delivery: &str) -> Value {
     ended
 }
 
+/// The fault file the server in [`setup`] was started with.
+fn faults_of(server: &Server) -> Utf8PathBuf {
+    server.data.parent().expect("the server's data is in its temp").join("faults")
+}
+
 fn setup(temp: &Utf8Path) -> (Github, Server, Utf8PathBuf, String, Utf8PathBuf) {
     let github = Github::new(temp);
-    let server = start_mirrored(temp, &github, &no_api());
+    let faults = temp.join("faults");
+    std::fs::write(&faults, "").expect("faults");
+    let server = start_mirrored_with(
+        temp,
+        &github,
+        &no_api(),
+        &[("NEWGIT_SERVE_FAULT_FILE", faults.as_str())],
+    );
     let home = temp.join("jack");
     github.for_client(&home);
     let token = login(&server, &home, "jack");

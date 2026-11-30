@@ -178,6 +178,10 @@ fn export_home(app: &App, home: &str) -> ApiResult<()> {
             stamp,
         }
         .run(waiting.map(|pull| pull.commit.as_str()));
+        // Tests only (`NEWGIT_SERVE_FAULT_FILE`): an export held here has not
+        // yet said what a pull was refused for is over, so a test reads that
+        // refusal without racing it. Before the db lock, so nothing waits on it.
+        app.log.wait_while("hold-export-over");
         let db = app.db.lock();
         match exported {
             Ok(tip) => {

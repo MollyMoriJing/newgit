@@ -57,12 +57,19 @@ fn fetch<'a>(repo: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
 #[test]
 fn deferred_maintenance_runs_only_where_git_would_have() {
     let (_guard, temp) = tempdir();
-    let plain = repo(&temp, "plain", &[]);
-    let band = repo(&temp, "band", &[]);
-    let opted = repo(&temp, "opted", &[]);
+    // Each repo says what it wants itself: the developer's global config is
+    // read too, as Git reads it, and CI's turns auto-maintenance off.
+    let on = ("maintenance.auto", "true");
+    let plain = repo(&temp, "plain", &[on, ("maintenance.autoDetach", "true")]);
+    let band = repo(&temp, "band", &[on]);
+    let opted = repo(&temp, "opted", &[on]);
     let off = repo(&temp, "off", &[("maintenance.auto", "false")]);
-    let attached = repo(&temp, "attached", &[("maintenance.autoDetach", "false")]);
-    let gc_attached = repo(&temp, "gc-attached", &[("gc.autoDetach", "false")]);
+    let attached = repo(
+        &temp,
+        "attached",
+        &[on, ("maintenance.autoDetach", "false")],
+    );
+    let gc_attached = repo(&temp, "gc-attached", &[on, ("gc.autoDetach", "false")]);
 
     git::defer_auto_maintenance();
     git::note_maintenance(&fetch(&plain, &[]));

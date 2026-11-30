@@ -33,7 +33,11 @@ fn kept(dir: &Utf8Path) -> String {
 fn plant(store: &Utf8Path, prefix: &str, work: &Utf8Path, at: &str, base: &str) -> String {
     git(
         store,
-        &["update-ref", "refs/newgit/views/root/trusted/0123456789abcdef", at],
+        &[
+            "update-ref",
+            "refs/newgit/views/root/trusted/0123456789abcdef",
+            at,
+        ],
     );
     git(work, &["checkout", "-q", "--detach", base]);
     std::fs::write(work.join("left"), format!("left {store}\n")).expect("write");
