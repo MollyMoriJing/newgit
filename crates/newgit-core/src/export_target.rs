@@ -110,6 +110,85 @@ pub fn export_value(entries: &[ExportEntry]) -> Option<toml::Value> {
     }
 }
 
+/// A tracker's `upstream` (#489): the outside project it is a fork of, whose
+/// branch `newgit pull` merges into it. `"github.com/pingdotgg/t3code"`, or
+/// `{ url = "github.com/pingdotgg/t3code", branch = "main" }`. Its commits
+/// are read as the tracker's rooted view (what a rooted export pushes), so
+/// they come in through split like a rooted target's. Nothing is ever pushed
+/// to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upstream {
+    pub url: String,
+    /// The branch merged in (`main` when left out).
+    #[serde(default = "default_upstream_branch")]
+    pub branch: String,
+}
+
+fn default_upstream_branch() -> String {
+    "main".to_owned()
+}
+
+impl Upstream {
+    /// Where Git fetches it from, as [`push_url`] spells a URL.
+    pub fn fetch_url(&self) -> String {
+        push_url(&self.url)
+    }
+
+    /// How a merge and the output name it: `github.com/pingdotgg/t3code main`.
+    pub fn describe(&self) -> String {
+        format!("{} {}", self.url, self.branch)
+    }
+}
+
+/// `upstream` as the file writes it: a URL, or a table with `url` and
+/// `branch`. `Err` says what is wrong, for the definition's error.
+pub fn parse_upstream(value: &toml::Value) -> std::result::Result<Upstream, String> {
+    let upstream = match value {
+        toml::Value::String(url) => Upstream {
+            url: url.clone(),
+            branch: default_upstream_branch(),
+        },
+        toml::Value::Table(table) => Upstream::deserialize(table.clone())
+            .map_err(|error| format!("`upstream` table: {}", error.message()))?,
+        other => {
+            return Err(format!(
+                "`upstream` is a URL, or a table with `url` and `branch`; found a {}",
+                other.type_str()
+            ));
+        }
+    };
+    let url = upstream.url.trim();
+    if url.is_empty() {
+        return Err("`upstream` has an empty `url`".to_owned());
+    }
+    if is_bare_owner_repo(url) {
+        return Err(format!(
+            "`upstream` URL `{url}` could be GitHub's or a directory: write `github.com/{url}` \
+             for GitHub, or `./{url}` for a path"
+        ));
+    }
+    let branch = upstream.branch.trim();
+    if branch.is_empty() || branch.starts_with('-') || branch.contains("..") || branch.contains(' ')
+    {
+        return Err(format!("`upstream` branch `{branch}` is not a branch name"));
+    }
+    Ok(Upstream {
+        url: url.to_owned(),
+        branch: branch.to_owned(),
+    })
+}
+
+/// `upstream` as [`parse_upstream`] reads it back: the URL alone when the
+/// branch is `main`.
+pub fn upstream_value(upstream: &Upstream) -> toml::Value {
+    if upstream.branch == default_upstream_branch() {
+        toml::Value::String(upstream.url.clone())
+    } else {
+        toml::Value::try_from(upstream).expect("an upstream is a table")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportTarget {
     /// The repository's name (`newgit` for `github.com/Spheroman/newgit`),

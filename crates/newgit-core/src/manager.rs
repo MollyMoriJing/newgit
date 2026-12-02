@@ -67,7 +67,9 @@ pub use stale_render::{PossiblyStale, StaleRender};
 mod stale_definition;
 pub use stale_definition::UnboundResource;
 mod target_push;
+mod upstream;
 use target_push::{Pushing, PutBack};
+pub use upstream::{UpstreamMerging, UpstreamPull};
 
 /// The store remote a workspace's `git push` is forwarded to.
 const PUBLISH_REMOTE: &str = "origin";
@@ -10569,13 +10571,18 @@ impl BranchManager {
     /// view an export of it sent, which notes each of its commits so a split
     /// finds them again.
     fn compose_rooted(&self, target: &ExportTarget, tracker: &str, commit: &str) -> Result<String> {
+        self.compose_rooted_at(&export_ref(&target.name, "pull-base"), tracker, commit)
+    }
+
+    /// [`Self::compose_rooted`], composed to ref `at`.
+    fn compose_rooted_at(&self, at: &str, tracker: &str, commit: &str) -> Result<String> {
         self.bring_pins(tracker, commit, &BTreeMap::new())?;
         let project = self.store.paths().project_root.clone();
         let everything = |_: &str| true;
         crate::compose::compose(
             &project,
             tracker,
-            &[(export_ref(&target.name, "pull-base"), commit.to_owned())],
+            &[(at.to_owned(), commit.to_owned())],
             &crate::compose::ComposeOptions {
                 readable: &everything,
                 admit: None,
@@ -10699,6 +10706,29 @@ impl BranchManager {
         theirs: &str,
         ours: Option<&str>,
     ) -> Result<RootedPull> {
+        let source = RootedSource::target(target);
+        self.rooted_merge_from(&source, tracker, theirs, ours)?
+            .map_err(|conflict| {
+                NewgitError::Unsupported(format!(
+                    "`{tracker}`'s `main` and `{}` on `{}` both moved, and merging them \
+                     conflicts ({}), so nothing moved: merge them on the target and pull again",
+                    target.branch,
+                    target.name,
+                    conflict.files.join(", ")
+                ))
+            })
+    }
+
+    /// [`Self::rooted_merge`] from `source`, an export target or an
+    /// upstream (#489): a real conflict is returned, not an error, for the
+    /// caller to say what to do, or to leave the merge in a workspace.
+    pub(crate) fn rooted_merge_from(
+        &self,
+        source: &RootedSource,
+        tracker: &str,
+        theirs: &str,
+        ours: Option<&str>,
+    ) -> Result<std::result::Result<RootedPull, RootedConflict>> {
         let project = self.store.paths().project_root.clone();
         let definition = self
             .carved
@@ -10718,7 +10748,9 @@ impl BranchManager {
             .filter(|child| child.parent.as_deref() == Some(tracker))
             .collect();
         let exported = match (ours, children.is_empty()) {
-            (Some(ours), false) => Some(self.compose_rooted(target, tracker, ours)?),
+            (Some(ours), false) => {
+                Some(self.compose_rooted_at(&source.compose_ref, tracker, ours)?)
+            }
             _ => None,
         };
         let mut new_args = vec![theirs];
@@ -10733,7 +10765,7 @@ impl BranchManager {
             &all,
             Some(&definition.mount),
         )? {
-            return Err(outside_git_on_target(&commit, &target.name, &path, &owner));
+            return Err(outside_git_on_target(&commit, &source.name, &path, &owner));
         }
         let mut count_args = vec!["-C", project.as_str(), "rev-list", "--count"];
         count_args.extend(&new_args);
@@ -10741,7 +10773,7 @@ impl BranchManager {
             .trim()
             .parse()
             .unwrap_or(0);
-        let from = format!("{} {}", recorded_source(&target.url), target.branch);
+        let from = source.from.clone();
         let mut moved_children: Vec<(String, String)> = Vec::new();
         let split_tip = if children.is_empty() {
             None
@@ -10766,25 +10798,23 @@ impl BranchManager {
             Some(ours) => match self.merge_pulled(ours, theirs, &format!("Merge {from}"))? {
                 Ok(merged) => (merged, true),
                 Err(files) => {
-                    return Err(NewgitError::Unsupported(format!(
-                        "`{tracker}`'s `main` and `{}` on `{}` both moved, and merging them \
-                         conflicts ({}), so nothing moved: merge them on the target and pull \
-                         again",
-                        target.branch,
-                        target.name,
-                        files.join(", ")
-                    )));
+                    return Ok(Err(RootedConflict {
+                        files,
+                        tip: theirs.to_owned(),
+                        commits,
+                        children: moved_children,
+                    }));
                 }
             },
         };
-        Ok(RootedPull {
+        Ok(Ok(RootedPull {
             tip: theirs.to_owned(),
             main,
             merged,
             commits,
             children: moved_children,
             from,
-        })
+        }))
     }
 
     fn pull_view(&self, target: &ExportTarget, theirs: &str) -> Result<PullRemoteOutcome> {
@@ -17159,7 +17189,56 @@ pub struct TrackerMerge {
 }
 
 /// What a tracker's rooted export target makes of its `main`.
-struct RootedPull {
+/// Where a rooted pull's commits come from: an export target rooted at the
+/// tracker, or the tracker's `upstream` (#489). Either way they are the
+/// tracker's rooted view, so they come in through split.
+pub(crate) struct RootedSource {
+    /// How a refusal names it: the target's name, or the upstream's URL.
+    pub(crate) name: String,
+    /// How a merge names it: `github.com/acme/ui main`.
+    pub(crate) from: String,
+    /// The ref the tracker's own commit is composed at, rooted at it, to
+    /// tell what is new there.
+    pub(crate) compose_ref: String,
+}
+
+impl RootedSource {
+    fn target(target: &ExportTarget) -> Self {
+        Self {
+            name: target.name.clone(),
+            from: format!("{} {}", recorded_source(&target.url), target.branch),
+            compose_ref: export_ref(&target.name, "pull-base"),
+        }
+    }
+
+    /// `tracker`'s `upstream`.
+    pub(crate) fn upstream(tracker: &str, upstream: &crate::export_target::Upstream) -> Self {
+        Self {
+            name: upstream.url.clone(),
+            from: format!("{} {}", recorded_source(&upstream.url), upstream.branch),
+            compose_ref: upstream_ref(tracker, "pull-base"),
+        }
+    }
+}
+
+/// Where `tracker`'s upstream's refs live: `tip` (what was fetched), and
+/// `pull-base` (its own commit composed rooted at it).
+pub(crate) fn upstream_ref(tracker: &str, name: &str) -> String {
+    format!("refs/newgit/upstreams/{tracker}/{name}")
+}
+
+/// A rooted pull whose merge conflicts: what [`RootedPull`] would have been.
+pub(crate) struct RootedConflict {
+    /// The files that conflict, in the tracker's own tree.
+    pub(crate) files: Vec<String>,
+    /// The other side's tip, split into the tracker when it mounts trackers.
+    pub(crate) tip: String,
+    pub(crate) commits: usize,
+    /// Trackers mounted in it whose commits the split made.
+    pub(crate) children: Vec<(String, String)>,
+}
+
+pub(crate) struct RootedPull {
     /// The target's tip, split into the tracker when it mounts trackers.
     tip: String,
     /// The tracker's commit with the target's commits in.

@@ -368,7 +368,8 @@ history instead: the branch (its `HEAD` by default) becomes the tracker's
 history stays in its own repository and never enters this project's, so
 `git log` under the mount starts there. A `--from` path is relative to where you
 run it. `newgit pull <tracker>...` moves its pin to its `follow` ref in one
-commit, after taking what is new on an export target rooted at it, and
+commit, after taking what is new on an export target rooted at it and
+merging its `upstream` (the outside project it forks), and
 `newgit pull` alone does it for every tracker in Git mounted here, at any
 depth, still one commit on the branch it runs on (a child's pin moves by a
 commit in the tracker that mounts it first). No tracker's `main` moves until
@@ -432,6 +433,7 @@ resources = ["staging-tunnel"]
 | `requires` | array of strings | no | `[]` | trackers or roles it cannot do without: binding it binds them, and they cannot be dropped while it is bound. In a child's definition, a tracker is a path from its parent (`vendor` is a sibling, `../site` goes up). |
 | `resources` | array of strings | no | `[]` | resources it brings: they bind only while it is bound. `newgit tracker use` binds and prepares them and starts their `autostart` action; `drop` stops them and releases their binding. |
 | `export` | string, table, or array of those | no | — | where a tracker in Git ships through `newgit export --remote`: a URL it declares (`"github.com/acme/widget"`, or `{ url = …, branch = …, branches = …, name = … }`), the target rooted at it; `"inherit"`, wherever its parent ships; or a list of those. Left out, it never ships. `tracker create --git --path` writes `"inherit"`. A tracker outside Git may not have one. See *Export*. |
+| `upstream` | string or table | no | — | the outside project a tracker in Git is a fork of, whose branch `newgit pull` merges into it: a URL (`"github.com/pingdotgg/t3code"`), or `{ url = …, branch = … }` (`branch` defaults to `main`). Its commits are read as this tracker's rooted view, as a rooted export target's are, so they are mapped into its own history (a commit already brought in through the export target is recognised). Plain `newgit pull` merges it after the export targets; a conflict is passed over and named, and `newgit pull <tracker> --upstream` leaves that merge in the workspace to resolve. Nothing is ever pushed to it. Not on root, nor on a tracker outside Git. |
 | `maintainers` | string | no | its `audience` | who may merge changes to it on a remote: `owner` (the project's owner), `project-devs`, or `user:<login>`. Changing a tracker's definition is changing the tracker that owns its file in `.newgit/trackers/` — `access` unless a tracker in Git mounted beside it at `.newgit/trackers` claims the file — so governance layers: an `admin` tracker with `mount = ".newgit/trackers"` and `paths = ["web.toml"]` decides who changes `web`'s paths, audience, and maintainers. Governance only delegates downward: a claim on `<T>.toml` counts only when the claiming tracker's own definition is held by whoever holds `<T>.toml`, and no tracker may claim `access.toml` or its own definition (refused here; ignored by the remote). A child's definition is in its parent's own `.newgit/trackers/`, so the parent's maintainers govern it. |
 
 The paths of a tracker outside Git stay out of Git: `newgit tracker track` adds them to

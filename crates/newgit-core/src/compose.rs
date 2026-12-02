@@ -1784,6 +1784,23 @@ impl<'a> Splitter<'a> {
                 parents.push(root);
             }
         }
+        if let [only] = parents.as_slice()
+            && commit.parents.len() == 1
+            && let Some(tracker) = upstream_merge_side(&self.objects.commit(only)?.message)
+        {
+            return Err(NewgitError::Unsupported(format!(
+                "commit {} stands on {} alone, the upstream's side of a merge `newgit pull {} \
+                 --upstream` left: on it alone, `{}` would leave its own line for the \
+                 upstream's. Redo the merge so it has both parents (`git reset --hard {}^`, \
+                 then pull again)",
+                short(view),
+                short(&commit.parents[0]),
+                tracker_path(&tracker),
+                tracker_path(&tracker),
+                short(&commit.parents[0]),
+            ))
+            .into());
+        }
         let definitions = self.flattened(&commit.tree, Utf8Path::new("."))?;
         let mut earlier = self.options.forks_before.to_vec();
         for parent in &commit.parents {
@@ -2434,6 +2451,12 @@ impl<'a> Splitter<'a> {
     }
 }
 
+/// The trailer on the root commit an upstream merge left in a workspace
+/// stands on (#489): `MERGE_HEAD`'s, which moves a tracker's pin to its
+/// upstream's tip. Only a merge with it as its second parent may follow it;
+/// a commit on it alone would move the tracker sideways, dropping its line.
+pub const UPSTREAM_MERGE_TRAILER: &str = "Newgit-Upstream-Merge";
+
 /// Whether a merge's message is one nobody wrote: Git's own (`Merge branch
 /// 'x'`, `Merge remote-tracking branch 'origin/x'`, with an optional ` into
 /// y`) or newgit's (`Merge `x` into y`), one line. A merge exempt from the
@@ -2470,6 +2493,17 @@ pub fn stock_merge_message(message: &[u8]) -> bool {
         return quoted(rest, '`', '`') && rest.contains(" into ");
     }
     false
+}
+
+/// The tracker a root commit's [`UPSTREAM_MERGE_TRAILER`] names: it is the
+/// upstream's side of a merge left in a workspace.
+fn upstream_merge_side(message: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(message).ok()?;
+    let prefix = format!("{UPSTREAM_MERGE_TRAILER}: ");
+    text.lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map(|tracker| tracker.trim().to_owned())
 }
 
 /// Whether `name` is one `git check-ref-format --branch` accepts: no

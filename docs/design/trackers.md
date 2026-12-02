@@ -1022,6 +1022,50 @@ when the instance merges. That holds in the project root too: there, `newgit
 merge main` lands them. `newgit pull --remote` is unchanged, and still the
 one command that moves a tracker's `main` straight from a target.
 
+**An upstream merges where the code lives (decided, #489).** A tracker in
+Git that forks an outside project declares it, `upstream =
+"github.com/pingdotgg/t3code"` (or `{ url, branch }`, `main` by default),
+in its definition, so adding one takes an owner's merge, like `export`.
+Its commits are read as the tracker's rooted view, as a rooted export
+target's are, which makes the id map run both ways with no import of its
+own: split rooted at the tracker recognises a commit it has seen (its
+note, a split commit's `Newgit-Split` trailer, or the tracker's own
+history) and makes a new tracker commit only for one it has not, and
+compose rebuilds every split commit as the original it names. So pulling
+pingdotgg/t3code directly gives the same t3code ids as pulling it later
+through Spheroman/t3code, and an export of the merge pushes upstream's own
+ids back: GitHub sees `newgit` + `pingdotgg/main`.
+
+Plain `newgit pull` fetches it into `refs/newgit/upstreams/<tracker>/tip`
+after the tracker's targets and merges it on top of them, the same
+deterministic merge (`Merge github.com/pingdotgg/t3code main`, newgit's
+own) on the instance's branches, in the one `Update trackers` commit. A
+conflict passes the upstream over, names it, and still takes what the
+follow ref and targets brought. `newgit pull t3code --upstream` merges it
+alone: cleanly, the same commit; on a conflict, the merge is left in the
+workspace of the instance it runs in, and nowhere else. `MERGE_HEAD` is
+never the foreign commit. It is a view commit newgit makes, `P`: a root
+commit on `HEAD`'s moving t3code's pin to the upstream's mapped tip `U'`
+and nothing else (up to root, for a tracker mounted below another),
+composed and noted like any pull commit, its message carrying a
+`Newgit-Upstream-Merge: <tracker>` trailer. newgit runs `git
+merge-recursive B -- HEAD P` with an explicit base `B` (`P`'s tree with the
+mount at the view of `merge-base(pin, U')`, in the tracker's own history),
+so only the mount can conflict, and writes `MERGE_HEAD`, `MERGE_MSG`
+(`` Merge `<url>/<branch>` into t3code ``, a stock message), and
+`MERGE_MODE = no-ff` (without it `git commit` drops `HEAD`, which `P`
+descends from). `git status`, `git merge --abort`, and `git commit` then
+work as an agent expects. The committed view merge splits as any merge
+does: t3code's part matches neither parent, so it becomes a t3code commit
+on `[pin, U']`. Split refuses a commit whose only parent is `P`: it would
+move the pin sideways onto the upstream's line. The cost is visible but not
+new: root's history keeps `P`, a pin-only commit before the merge, the
+shape of `Update trackers`. Refused with an operation in progress, staged
+changes, changes under the mount, the tracker (or one mounting it)
+unbound, a tracker sharing the mount, and, as for a target, a history
+adding a file a tracker outside Git owns. Nothing is ever pushed to an
+upstream; `newgit merge main`, then export, publish the merge.
+
 **A child moves in the tracker that mounts it (decided, #426).** A child's
 pin is part of its parent's commits, so moving it is a commit in the
 parent, whose own pin then moves in *its* parent, up to root: one commit per
@@ -1643,9 +1687,11 @@ named and skipped.
 - **#144 (bring t3code in):** Spheroman/newgit's export *leaves t3code out*
   (decided 2026-11-05, replacing 2026-11-04's): Spheroman/t3code is t3code's
   mirror, rooted at it, and importing t3code once put 8,164 of its commits
-  into newgit's view and onto the public mirror. FORK.md: upstream comes in
-  by merging pingdotgg/t3code into the fork's `newgit` branch, then `newgit
-  pull t3code` (or plain `newgit pull`), one commit here. The
+  into newgit's view and onto the public mirror. Upstream comes in with
+  `upstream = "github.com/pingdotgg/t3code"` in t3code's definition:
+  plain `newgit pull` merges it, and `newgit pull t3code --upstream` leaves
+  a conflicting merge in the workspace (#489), with no second clone and no
+  push to the fork that bypasses newgit's merge. The
   cold-start measurement doubles as the profile cost check.
 
 ---
