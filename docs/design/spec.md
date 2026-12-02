@@ -2107,7 +2107,8 @@ Ideas that are still deferred, and the shape they should take:
   (`git commit` also checkpoints), *inject* (`pnpm dev` gets the instance's
   ports), or *advise* (`git checkout -b` suggests `newgit spawn`), and never
   *emulate*. Each shim runs the real command and announces itself in its
-  output, which doubles as onboarding.
+  output, which doubles as onboarding. Planned for 0.13.0 ([#510], [#511],
+  [#512]).
 - **Env files in the command environment.** `[run] env_files =
   [".env.local"]` or `newgit run --env-file`. It belongs to run policy, not
   trackers: a tracker owns a file's content, and which files become process
@@ -2116,8 +2117,10 @@ Ideas that are still deferred, and the shape they should take:
   replacing the clone under the same contract (see *The materializer is
   replaceable*).
 - **Network isolation.** Ports are per-instance values today. A reverse
-  proxy and branch hostnames come next; Linux namespaces only for untrusted
-  agents.
+  proxy and branch hostnames (`<instance>.<project>.localhost`) come next,
+  in 0.14.0 ([#513], [#514], [#515]); they name instances and isolate their
+  cookies, but are not a security boundary. Linux namespaces only for
+  untrusted agents.
 - **Hermetic builds.** Delegated to Nix or Bazel where a project uses them,
   never reimplemented.
 - **Richer export.** Deterministic transforms beyond path filters, and
@@ -2125,3 +2128,10 @@ Ideas that are still deferred, and the shape they should take:
   a feature.
 - **Running on another machine.** [`hosts.md`](hosts.md) sketches `spawn
   --on <host>`.
+
+[#510]: https://github.com/Spheroman/newgit/issues/510
+[#511]: https://github.com/Spheroman/newgit/issues/511
+[#512]: https://github.com/Spheroman/newgit/issues/512
+[#513]: https://github.com/Spheroman/newgit/issues/513
+[#514]: https://github.com/Spheroman/newgit/issues/514
+[#515]: https://github.com/Spheroman/newgit/issues/515

@@ -1311,40 +1311,56 @@ Served by the Worker. Every action is also a CLI command. Tracked as the
 
 ## What's Next
 
-Grouped, not strictly ordered; the milestones on GitHub hold the detail.
-Each piece lands alone and keeps the suite green.
+Revised 2026-12-02. newgit.dev moves from the Worker to
+[`newgit serve`](serve.md) in 0.12.0, and the Worker, `remote/`, and
+[anchoring.md](anchoring.md) are deleted with it. Nothing new is built on
+the Worker: every item below is built on `serve`, and the issues it names
+were rewritten for `serve` on 2026-12-02. The milestones on GitHub hold the
+detail. Each piece lands alone and keeps the suite green.
 
-1. **CLI gaps** over API that already exists: `newgit token create|list|
+1. **Move newgit.dev to `serve` (0.12.0):** host it ([#463]), serve Git
+   from a host Cloudflare doesn't proxy ([#462]), make purges stick
+   ([#474], [#501], [#473]), cut over, and delete the Worker. The rename
+   to nougat ([#464]) lands last, alone.
+2. **Local first (0.13.0, 0.14.0):** command shims ([#510]–[#512]) and
+   branch hostnames through a local reverse proxy ([#513]–[#515]); see
+   *Not yet* in [spec.md](spec.md). They come before the forge because
+   every agent session feels them.
+3. **CLI gaps** over API that already exists: `newgit token create|list|
    revoke` (`POST`/`GET /v1/tokens`, `DELETE /v1/tokens/<id>`), and `newgit
    branch create` / `branch default`. `--json` on the commands that lack it,
    `status` first, under one contract ([#165]).
-2. **Known holes:** a definition claim that locks the owner out ([#228]); a
-   per-user tracker's `main` reaching the remote only through a checkpoint
-   ([#224]); the push outbox never garbage-collected ([#107]).
-3. **Overlap reporting** in `newgit status --json`.
-4. **Export follow-ups** (*Outside repositories as trackers*): mount
-   imported trackers through one merge commit ([#139]), import an outside
-   repository unchanged as a tracker in Git ([#140]), export a tracker as its
-   own root ([#141]), pull a target's new commits back into its trackers
-   ([#142]).
-5. **Forge parity with `gh`** ([#160]–[#181]): latency budgets, `newgit
-   api`, `pr create|list|view|diff|checkout|review|merge`, checks on
-   checkpoints, an event stream, issues, labels, forks, search, an inbox,
-   and releases. Alongside it, a published benchmark of the remote under
-   agent-shaped load ([#148]).
+4. **Known holes:** a per-user tracker's `main` reaching the remote only
+   through a checkpoint ([#224]); the push outbox never garbage-collected
+   ([#107]). Overlap reporting in `newgit status --json`.
+5. **Identities for sandboxes and cloud agents** that decrypt encrypted
+   trackers ([#430]). Previews and cloud agents both need it.
 6. **Previews:** the base image and environment snapshots keyed on resource
    versions; preview orchestration (resolve trackers, share-or-start,
-   restore, project per-user trackers, start resources, serve through the
-   Worker with auth) and `newgit preview --json`; checkpoint snapshots
-   inside sandboxes; CI on push with the preview-ready snapshot step.
-   Reviews that place a change's services in the preview and run its
-   clients locally, through a trial merge (*Reviewing a change*, [#229]).
-7. **The web UI** ([#182]–[#200]): sign-in ([#185]), the project,
-   checkpoint, and audience views, and the forge's pages. **Open preview**
-   ([#200]) waits for previews, so it works on day one.
-8. **Beyond one owner:** orgs, with group owners, group audiences, and
+   restore, project per-user trackers, start resources, serve with auth) and
+   `newgit preview --json`; checkpoint snapshots inside sandboxes; CI on
+   push with the preview-ready snapshot step. Reviews that place a change's
+   services in the preview and run its clients locally, through a trial
+   merge (*Reviewing a change*, [#229]). Where sandboxes run once
+   Cloudflare's are gone is open. A preview's address follows the local
+   hostnames of 0.14.0.
+7. **Forge parity with `gh`** ([#160]–[#181]): `pr create` and `pr
+   checkout` are done (#408). Still to come: latency budgets, `newgit api`,
+   `pr list|view|diff|review|merge`, checks on checkpoints, an event
+   stream, issues, labels, forks, search, an inbox, and releases. Alongside
+   it, a published benchmark of the remote under agent-shaped load
+   ([#148]).
+8. **The web UI** ([#182]–[#200]), served by `serve` itself: sign-in
+   ([#185]), the project, checkpoint, and audience views, and the forge's
+   pages. **Open preview** ([#200]) waits for previews, so it works on day
+   one.
+9. **Beyond one owner:** orgs, with group owners, group audiences, and
    membership as a tracker ([#227]); and whether projects survive at all
    ([#201]).
+
+*Done since the last revision:* the export follow-ups ([#139]–[#142]) and
+the t3code milestone ([#144]), including merging a tracker's outside
+upstream (#489); a definition claim that could lock the owner out ([#228]).
 
 ---
 
@@ -1481,3 +1497,16 @@ leans on:
 [#227]: https://github.com/Spheroman/newgit/issues/227
 [#228]: https://github.com/Spheroman/newgit/issues/228
 [#229]: https://github.com/Spheroman/newgit/issues/229
+[#430]: https://github.com/Spheroman/newgit/issues/430
+[#462]: https://github.com/Spheroman/newgit/issues/462
+[#463]: https://github.com/Spheroman/newgit/issues/463
+[#464]: https://github.com/Spheroman/newgit/issues/464
+[#473]: https://github.com/Spheroman/newgit/issues/473
+[#474]: https://github.com/Spheroman/newgit/issues/474
+[#501]: https://github.com/Spheroman/newgit/issues/501
+[#510]: https://github.com/Spheroman/newgit/issues/510
+[#511]: https://github.com/Spheroman/newgit/issues/511
+[#512]: https://github.com/Spheroman/newgit/issues/512
+[#513]: https://github.com/Spheroman/newgit/issues/513
+[#514]: https://github.com/Spheroman/newgit/issues/514
+[#515]: https://github.com/Spheroman/newgit/issues/515

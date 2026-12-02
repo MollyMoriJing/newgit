@@ -1783,7 +1783,7 @@ named and skipped.
 
 ## Build order
 
-Status as of 2026-11-11. Each step lands alone and keeps the suite green.
+Status as of 2026-12-02. Each step lands alone and keeps the suite green.
 
 **Before roots (done, 2026-10):** tracker repos with real history (`main`,
 `instances/<instance>`) in the shared store; the `root` tracker, ownership by
@@ -1810,10 +1810,11 @@ headers were recorded — is replaced by the steps below and deleted.
 4. **Delete the old engine.** *Done:* date interleave, group scheduler,
    `Newgit-Split-Parent`, carving with history, `tracker repair`,
    workspace-path storage, `project`.
-5. **The t3code milestone** on the new engine: #140, #141, #142, and #143
-   are done. For #144, a mounted tracker joins as one commit, a mirror holds
-   only what it ships, the project root fetches from the endpoint, and a
-   webhook brings GitHub's merges in; bringing the real t3code in is next.
+5. **The t3code milestone** on the new engine. *Done:* #140–#144 (a
+   mounted tracker joins as one commit, a mirror holds only what it ships,
+   the project root fetches from the endpoint, and a webhook brings
+   GitHub's merges in), and #489: a tracker's outside `upstream`
+   (`pingdotgg/t3code`) is merged from inside newgit by `newgit pull`.
 6. **Roles are forks** (#201's *Roles are forks* build order): step 1,
    `tracker create --from` for trackers outside Git, is *done* (#415; see
    *Binding*). Merging between members with `--disclose` is next.
@@ -1822,9 +1823,10 @@ headers were recorded — is replaced by the steps below and deleted.
    `spawn --from <instance>` with `requires` checked between instances,
    profiles, the per-remote redesign, the `newgit branch` CLI.
 
-Then the preview work in [remote.md](remote.md) continues on top: a
-preview's environment identity is simply the set of tracker commits it
-composes.
+Landings on the remote follow [landing.md](landing.md); newgit.dev moves
+from the Worker to `newgit serve` in 0.12.0. Then the preview work in
+[remote.md](remote.md) continues on top: a preview's environment identity is
+simply the set of tracker commits it composes.
 
 ---
 
