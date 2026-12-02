@@ -38,6 +38,18 @@ impl BranchManager {
     /// known to be up to date. Trackers outside Git have no pins and are
     /// left alone.
     pub fn pull(&self, instance: Option<&str>, trackers: &[String]) -> Result<PullOutcome> {
+        let walked = self.pull_walk(instance, trackers, PullMode::Everything)?;
+        self.finish_pull(walked)
+    }
+
+    /// The walk of a pull, from root down: every pin that moves, and the
+    /// commits each tracker mounting one makes, with nothing landed yet.
+    pub(super) fn pull_walk(
+        &self,
+        instance: Option<&str>,
+        trackers: &[String],
+        mode: PullMode,
+    ) -> Result<PullWalk> {
         self.require_migrated()?;
         let (slug, workspace, base) = self.pull_base(instance)?;
         let (_, index) = self.base_pins(&base)?;
@@ -79,14 +91,20 @@ impl BranchManager {
                 .map(|branch| branch.dropped)
                 .unwrap_or_default()
         };
-        let mut run = PullRun {
-            only: trackers.iter().cloned().collect(),
-            dropped,
-            targets: self
+        let targets = match mode {
+            PullMode::Everything => self
                 .export_targets()?
                 .into_iter()
                 .filter(|target| target.root.is_some())
                 .collect(),
+            PullMode::Upstream | PullMode::Force(..) => Vec::new(),
+        };
+        let mut run = PullRun {
+            only: trackers.iter().cloned().collect(),
+            dropped,
+            targets,
+            mode,
+            conflict: None,
             land: Vec::new(),
             outcome: PullOutcome {
                 outside_git: if trackers.is_empty() {
@@ -102,6 +120,25 @@ impl BranchManager {
         };
         let root = self.root.name.clone();
         let moved = self.pull_below(&mut run, &root, &base)?;
+        Ok(PullWalk {
+            slug,
+            workspace,
+            base,
+            moved,
+            run,
+        })
+    }
+
+    /// Land what [`Self::pull_walk`] moved: one view commit on the
+    /// instance's branch, which its workspace takes.
+    pub(super) fn finish_pull(&self, walked: PullWalk) -> Result<PullOutcome> {
+        let PullWalk {
+            slug,
+            workspace,
+            base,
+            moved,
+            run,
+        } = walked;
         let mut outcome = run.outcome;
         // Every read refused (a token used in the wrong project, a member
         // removed): whether anything is behind is unknown, so say so
@@ -300,33 +337,52 @@ impl BranchManager {
         pin: &str,
     ) -> Result<PullStep> {
         let tracker = definition.name.clone();
+        if let PullMode::Force(forced, commit) = &run.mode
+            && forced == &tracker
+        {
+            run.outcome.pulled.push(PulledTracker {
+                commits: self.commits_between(pin, commit)?,
+                tracker,
+                from: String::new(),
+            });
+            return Ok(PullStep::Move(commit.clone()));
+        }
+        let upstream_only = matches!(run.mode, PullMode::Upstream);
         // A tracker the remote will not let this caller read is passed
         // over, like a missing ref, so it does not stop the rest.
-        let mut new = match self.follow_commit(definition) {
-            Ok(Some(new)) => new,
-            Ok(None) => {
-                run.outcome
-                    .no_follow
-                    .push((tracker, definition.follow.clone()));
-                return Ok(PullStep::Stay);
+        let mut new = if upstream_only {
+            pin.to_owned()
+        } else {
+            match self.follow_commit(definition) {
+                Ok(Some(new)) => new,
+                Ok(None) => {
+                    run.outcome
+                        .no_follow
+                        .push((tracker, definition.follow.clone()));
+                    return Ok(PullStep::Stay);
+                }
+                Err(NewgitError::Remote {
+                    status: 403,
+                    message,
+                }) => {
+                    run.outcome.unreadable.push((tracker, message));
+                    return Ok(PullStep::Stay);
+                }
+                Err(error) => return Err(error),
             }
-            Err(NewgitError::Remote {
-                status: 403,
-                message,
-            }) => {
-                run.outcome.unreadable.push((tracker, message));
-                return Ok(PullStep::Stay);
-            }
-            Err(error) => return Err(error),
         };
         // A pin on a line a reset dropped (`pull --remote --force`, #442),
         // with nothing of its own on it, follows the reset: it is behind, not
         // diverged, and the target is judged from the new line.
-        let reset = self.only_dropped(&tracker, pin, &new)?;
+        let reset = !upstream_only && self.only_dropped(&tracker, pin, &new)?;
         let followed = new.clone();
         let pinned = pin;
         let pin = if reset { followed.as_str() } else { pin };
-        let mut from = definition.follow.clone();
+        let mut from: Vec<String> = if upstream_only {
+            Vec::new()
+        } else {
+            vec![definition.follow.clone()]
+        };
         let mut children: Vec<(String, String)> = Vec::new();
         let targets: Vec<ExportTarget> = run
             .targets
@@ -338,7 +394,7 @@ impl BranchManager {
             match self.pull_target(target, &tracker, pin, &new) {
                 Ok(None) => {}
                 Ok(Some(rooted)) => {
-                    from = format!("{from} and {}", rooted.from);
+                    from.push(rooted.from);
                     new = rooted.main;
                     children.extend(rooted.children);
                 }
@@ -352,6 +408,47 @@ impl BranchManager {
                 }
             }
         }
+        // Its upstream (#489) goes on top of what its targets brought. A
+        // conflict passes it over, the rest of the pull still taken; asked
+        // for alone (`--upstream`), it is left for a workspace to resolve.
+        if let Some(upstream) = &definition.upstream {
+            match self.pull_upstream_onto(&tracker, upstream, pin, &new) {
+                Ok(None) => {}
+                Ok(Some(Ok(rooted))) => {
+                    from.push(rooted.from);
+                    new = rooted.main;
+                    children.extend(rooted.children);
+                }
+                Ok(Some(Err(conflict))) if upstream_only => {
+                    run.conflict = Some(UpstreamConflict {
+                        pin: pin.to_owned(),
+                        conflict,
+                    });
+                    return Ok(PullStep::Stay);
+                }
+                Ok(Some(Err(conflict))) => {
+                    run.outcome.upstream_failed.push((
+                        tracker.clone(),
+                        upstream.describe(),
+                        format!(
+                            "merging it conflicts ({}): `newgit pull {} --upstream` merges it \
+                             here",
+                            plural_files(conflict.files.len()),
+                            crate::tracker::tracker_path(&tracker)
+                        ),
+                    ));
+                }
+                Err(error) if upstream_only => return Err(error),
+                Err(error) => {
+                    run.outcome.upstream_failed.push((
+                        tracker.clone(),
+                        upstream.describe(),
+                        error.to_string(),
+                    ));
+                }
+            }
+        }
+        let from = from.join(" and ");
         let moving = match self.pin_move(&tracker, pin, &new)? {
             PinMove::UpToDate if reset => PinMove::Forward,
             moving => moving,
@@ -360,6 +457,13 @@ impl BranchManager {
             PinMove::UpToDate => {
                 run.outcome.up_to_date.push(tracker);
                 PullStep::Stay
+            }
+            PinMove::Diverged if upstream_only => {
+                return Err(NewgitError::Unsupported(format!(
+                    "`{}`'s pin would move back or sideways merging its upstream, so nothing \
+                     moved",
+                    crate::tracker::tracker_path(&tracker)
+                )));
             }
             PinMove::Diverged => {
                 run.outcome
@@ -454,6 +558,10 @@ pub struct PullOutcome {
     /// item): their pins are its commits, so they stay. Each is listed when
     /// it was named, or when its `follow` ref is ahead of its pin.
     pub unbound: Vec<(String, String)>,
+    /// Trackers whose `upstream` (the second item, `github.com/acme/ui
+    /// main`) could not be merged in, with why (a conflict, unreachable):
+    /// what else the pull brought them still came in.
+    pub upstream_failed: Vec<(String, String, String)>,
     /// Trackers named to pull that sit under one (the second item) whose
     /// export target could not be pulled from: they stay with it.
     pub with_parent: Vec<(String, String)>,
@@ -463,18 +571,55 @@ pub struct PullOutcome {
     pub outside_git: Vec<String>,
 }
 
+/// What a pull brings in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PullMode {
+    /// Everything "update" means: each tracker's `follow` ref, its rooted
+    /// export targets, and its upstream (`newgit pull`).
+    Everything,
+    /// Each named tracker's upstream alone (`newgit pull <tracker>
+    /// --upstream`): a conflict stops the walk's tracker where it is, in
+    /// [`PullRun::conflict`].
+    Upstream,
+    /// The tracker (the first item) moves to the commit (the second), and
+    /// nothing else is fetched: the side of an upstream merge left in a
+    /// workspace.
+    Force(String, String),
+}
+
+/// A pull walked, nothing landed yet.
+pub(super) struct PullWalk {
+    pub(super) slug: String,
+    pub(super) workspace: Option<camino::Utf8PathBuf>,
+    /// The root commit the pull goes on.
+    pub(super) base: String,
+    /// The pins root's commit moves: `(name in its tree, new)`.
+    pub(super) moved: Vec<(String, String)>,
+    pub(super) run: PullRun,
+}
+
+/// An upstream merge that conflicts, met by [`PullMode::Upstream`].
+pub(super) struct UpstreamConflict {
+    /// The tracker's pin it was merged into.
+    pub(super) pin: String,
+    pub(super) conflict: super::RootedConflict,
+}
+
 /// One `newgit pull` under way.
-struct PullRun {
+pub(super) struct PullRun {
     /// The trackers named; every one when empty.
     only: BTreeSet<String>,
     /// The trackers this instance does not bind.
     dropped: BTreeSet<String>,
     /// Every export target rooted at a tracker.
     targets: Vec<ExportTarget>,
+    mode: PullMode,
+    /// The upstream merge that conflicted, under [`PullMode::Upstream`].
+    pub(super) conflict: Option<UpstreamConflict>,
     /// Every tracker's new commit, at any depth: what lands on its branch
     /// for this instance.
-    land: Vec<(String, String)>,
-    outcome: PullOutcome,
+    pub(super) land: Vec<(String, String)>,
+    pub(super) outcome: PullOutcome,
 }
 
 /// What a pull does with one tracker's own pin.
@@ -490,7 +635,7 @@ enum PullStep {
 /// The message of a pull's commit in tracker `within` (root when `None`)
 /// moving `pulled`, each named from there: `Update trackers: lib (2
 /// commits), ui (1 commit)`.
-fn pull_message(pulled: &[PulledTracker], within: Option<&str>) -> String {
+pub(super) fn pull_message(pulled: &[PulledTracker], within: Option<&str>) -> String {
     let name = |tracker: &str| {
         let path = crate::tracker::tracker_path(tracker);
         match within {
@@ -513,4 +658,9 @@ fn pull_message(pulled: &[PulledTracker], within: Option<&str>) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     )
+}
+
+/// `12 files`, `1 file`.
+fn plural_files(count: usize) -> String {
+    format!("{count} file{}", if count == 1 { "" } else { "s" })
 }

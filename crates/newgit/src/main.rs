@@ -14,7 +14,7 @@ use newgit_core::manager::{
     InstanceReport, KeptBranch, MismatchCause, Readiness, RemoteExportOptions, RemoveOutcome,
     ResourceBindOutcome, SourceBranchOutcome, SourceBranchPolicy, StopStartOutcome,
     StopStartResource, StopStartStatus, TrackerBindOutcome, UndoOptions, UndoResourceOutcome,
-    VerifyResource, WorkspaceChange,
+    UpstreamPull, VerifyResource, WorkspaceChange,
 };
 use newgit_core::preflight::Outcome;
 use newgit_core::resource::{CheckpointMode, ResourceDefinition};
@@ -387,6 +387,14 @@ enum Command {
     /// Trackers outside Git have no pins and are left alone (`newgit
     /// tracker pull`)
     ///
+    /// A tracker that declares an `upstream` (the outside project it forks,
+    /// `upstream = "github.com/pingdotgg/t3code"`) then merges that branch
+    /// too, on top of what its targets brought. When that conflicts it is
+    /// passed over and named, and `newgit pull <tracker> --upstream` merges
+    /// it alone: cleanly, the same one commit; with conflicts, left in the
+    /// workspace as `git merge` leaves one, Git's markers under the mount,
+    /// for `git commit` (or `git merge --abort`)
+    ///
     /// With --remote <target>, bring the commits on an export target's branch
     /// (a pull request merged there) back instead: into the tracker a rooted
     /// target is rooted at, and its `main`, then its pin in the project root;
@@ -418,6 +426,11 @@ enum Command {
         /// With --remote --force: say what it would drop, and move nothing
         #[arg(long, requires = "force")]
         dry_run: bool,
+        /// Merge the one named tracker's `upstream` (the outside project it
+        /// forks) alone. A conflict is left in the workspace, as `git merge`
+        /// leaves one: resolve it, then `git commit`
+        #[arg(long, conflicts_with = "remote")]
+        upstream: bool,
     },
     /// Clone a project from a newgit remote: its default branch composed from
     /// the trackers in Git you may read, set up for newgit
@@ -1008,6 +1021,12 @@ fn dispatch(command: Command) -> Result<()> {
             remote: Some(target),
             ..
         } => pull_remote(&target),
+        Command::Pull {
+            trackers,
+            instance,
+            upstream: true,
+            ..
+        } => pull_upstream(instance, &trackers),
         Command::Pull {
             trackers, instance, ..
         } => pull(instance, &trackers),
@@ -6073,7 +6092,10 @@ fn pull(instance: Option<String>, named: &[String]) -> Result<()> {
         None => "the project root".to_owned(),
     };
     match &outcome.view {
-        None if outcome.unreadable.is_empty() && trackers.is_empty() => {
+        None if outcome.unreadable.is_empty()
+            && outcome.upstream_failed.is_empty()
+            && trackers.is_empty() =>
+        {
             println!("Nothing to pull: no mounted tracker is behind its `follow` ref in {place}")
         }
         None if outcome.unreadable.is_empty() => {
@@ -6173,6 +6195,16 @@ fn pull(instance: Option<String>, named: &[String]) -> Result<()> {
             ),
         );
     }
+    let mut upstream_failed: Vec<String> = Vec::new();
+    for (tracker, upstream, reason) in &outcome.upstream_failed {
+        println!(
+            "  `{}`: its upstream {upstream} was not merged ({reason})",
+            tracker_path(tracker)
+        );
+        if trackers.iter().any(|named| named == tracker) {
+            upstream_failed.push(format!("`{}`", tracker_path(tracker)));
+        }
+    }
     for (tracker, parent) in &outcome.with_parent {
         skip(
             tracker,
@@ -6210,6 +6242,79 @@ fn pull(instance: Option<String>, named: &[String]) -> Result<()> {
     }
     if !skipped.is_empty() {
         bail!("not pulled: {}", skipped.join(", "));
+    }
+    if !upstream_failed.is_empty() {
+        bail!("upstream not merged: {}", upstream_failed.join(", "));
+    }
+    Ok(())
+}
+
+/// `newgit pull <tracker> --upstream` (#489).
+fn pull_upstream(instance: Option<String>, named: &[String]) -> Result<()> {
+    let [tracker] = named else {
+        bail!("`--upstream` merges one tracker's upstream: `newgit pull <tracker> --upstream`");
+    };
+    let context = context_here()?;
+    let instance = instance.or_else(|| context.current_branch.clone());
+    let manager = BranchManager::open(context.store)?;
+    let tracker = tracker_id(tracker)?;
+    let place = match instance.as_deref() {
+        Some(instance) => format!("`{instance}`"),
+        None => "the project root".to_owned(),
+    };
+    match manager.pull_upstream(instance.as_deref(), &tracker)? {
+        UpstreamPull::Pulled(outcome) => match &outcome.view {
+            None => println!(
+                "Nothing to merge: `{}` already has its upstream in {place}",
+                tracker_path(&tracker)
+            ),
+            Some(view) => {
+                for pulled in &outcome.pulled {
+                    println!(
+                        "Merged {} from {} into `{}` in {place}, one commit ({})",
+                        plural(pulled.commits, "commit"),
+                        pulled.from,
+                        tracker_path(&pulled.tracker),
+                        short_rev(view)
+                    );
+                }
+            }
+        },
+        UpstreamPull::Merging(merging) => {
+            if let Some(commit) = &merging.committed {
+                println!(
+                    "Merged {} from {} into `{}` in {place} ({}): Git resolved what newgit's \
+                     merge could not",
+                    plural(merging.commits, "commit"),
+                    merging.upstream,
+                    tracker_path(&merging.tracker),
+                    short_rev(commit)
+                );
+                return Ok(());
+            }
+            println!(
+                "Merging {} from {} into `{}` in {}: {} conflict{}",
+                plural(merging.commits, "commit"),
+                merging.upstream,
+                tracker_path(&merging.tracker),
+                merging.place,
+                merging.files.len(),
+                if merging.files.len() == 1 { "" } else { "s" }
+            );
+            for file in &merging.files {
+                println!("  {file}");
+            }
+            println!(
+                "Resolve them, `git add` them, then `git commit` (or `git merge --abort`). The \
+                 commit is a merge whose second parent is {}'s tip.",
+                merging.upstream
+            );
+            bail!(
+                "the merge of {} into `{}` conflicts: resolve it, then `git commit`",
+                merging.upstream,
+                tracker_path(&merging.tracker)
+            );
+        }
     }
     Ok(())
 }

@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{NewgitError, Result};
-use crate::export_target::{ExportEntry, export_value, parse_export};
+use crate::export_target::{
+    ExportEntry, Upstream, export_value, parse_export, parse_upstream, upstream_value,
+};
 
 /// A named, versioned lane of file content. Parsed from
 /// `.newgit/trackers/<name>.toml`; the name comes from the filename.
@@ -76,6 +78,10 @@ pub struct TrackerDefinition {
     /// `"inherit"`, its parent's. Empty means it never ships, which fails
     /// closed. Only a tracker in Git has one.
     pub export: Vec<ExportEntry>,
+    /// The outside project it is a fork of (`upstream`, #489), whose branch
+    /// `newgit pull` merges into it. Only a tracker in Git, other than
+    /// root, has one.
+    pub upstream: Option<Upstream>,
     /// Paths inside this tracker's own that it does not own (another
     /// tracker does, or nothing does), so they are not this tracker's to
     /// capture, restore, or clear. Something inside one may be its own
@@ -191,6 +197,8 @@ pub struct TrackerDefinitionFile {
     resources: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     export: Option<toml::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upstream: Option<toml::Value>,
 }
 
 fn is_zero(value: &i32) -> bool {
@@ -270,6 +278,7 @@ impl TrackerDefinition {
             requires: Vec::new(),
             resources: Vec::new(),
             export: Vec::new(),
+            upstream: None,
             excluded: Vec::new(),
             ownership: Vec::new(),
             parent: None,
@@ -307,6 +316,7 @@ impl TrackerDefinition {
             requires: Vec::new(),
             resources: Vec::new(),
             export: Vec::new(),
+            upstream: None,
             excluded: Vec::new(),
             ownership: Vec::new(),
             parent: None,
@@ -369,6 +379,17 @@ impl TrackerDefinition {
                 })?
             }
         };
+        let upstream =
+            match &file.upstream {
+                None => None,
+                Some(value) => Some(parse_upstream(value).map_err(|reason| {
+                    NewgitError::InvalidDefinition {
+                        kind: "tracker",
+                        name: name.to_owned(),
+                        reason,
+                    }
+                })?),
+            };
         let definition = Self {
             name: name.to_owned(),
             audience: file.audience,
@@ -389,6 +410,7 @@ impl TrackerDefinition {
             requires: file.requires,
             resources: file.resources,
             export,
+            upstream,
             excluded: Vec::new(),
             ownership: Vec::new(),
             parent: None,
@@ -403,6 +425,21 @@ impl TrackerDefinition {
             return Err(self.invalid(
                 "`export` ships it through Git, and a tracker outside Git never leaves this \
                  machine through Git: drop `export`, or make it `git = true`"
+                    .to_owned(),
+            ));
+        }
+        if self.upstream.is_some() && !self.git {
+            return Err(self.invalid(
+                "`upstream` merges an outside project's Git history into it, and a tracker \
+                 outside Git has none: drop `upstream`, or make it `git = true`"
+                    .to_owned(),
+            ));
+        }
+        if self.upstream.is_some() && self.name == ROOT_TRACKER {
+            return Err(self.invalid(
+                "`upstream` merges an outside project into a mounted tracker, and root is \
+                 the project's own Git: `git pull <url> <branch>` in a workspace merges one \
+                 into it"
                     .to_owned(),
             ));
         }
@@ -558,6 +595,7 @@ impl TrackerDefinition {
         fork.requires = Vec::new();
         fork.resources = Vec::new();
         fork.export = Vec::new();
+        fork.upstream = None;
         fork.excluded = Vec::new();
         fork.ownership = Vec::new();
         fork.parent = None;
@@ -609,6 +647,7 @@ impl TrackerDefinition {
             requires: self.requires.clone(),
             resources: self.resources.clone(),
             export: export_value(&self.export),
+            upstream: self.upstream.as_ref().map(upstream_value),
         }
     }
 
@@ -636,6 +675,7 @@ impl TrackerDefinition {
             requires: Vec::new(),
             resources: Vec::new(),
             export: Vec::new(),
+            upstream: None,
             excluded: Vec::new(),
             ownership: Vec::new(),
             parent: None,
@@ -672,6 +712,7 @@ impl TrackerDefinition {
             requires: Vec::new(),
             resources: Vec::new(),
             export: Vec::new(),
+            upstream: None,
             excluded: Vec::new(),
             ownership: Vec::new(),
             parent: None,
@@ -1433,6 +1474,7 @@ mod tests {
             requires: Vec::new(),
             resources: Vec::new(),
             export: Vec::new(),
+            upstream: None,
             excluded: Vec::new(),
             ownership: Vec::new(),
             parent: None,

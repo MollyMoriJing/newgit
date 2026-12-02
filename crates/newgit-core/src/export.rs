@@ -228,6 +228,7 @@ mod tests {
             requires: Vec::new(),
             resources: Vec::new(),
             export: Vec::new(),
+            upstream: None,
             excluded: Vec::new(),
             ownership: Vec::new(),
             parent: None,

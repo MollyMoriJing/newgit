@@ -215,7 +215,22 @@ Remote:
   the same merge commit (newgit's, dated from its parents), so merging both
   lands one merge. It is unsigned, so a target that requires signed commits
   rejects an export carrying it
-  ([#443](https://github.com/Spheroman/newgit/issues/443))
+  ([#443](https://github.com/Spheroman/newgit/issues/443)). A tracker with
+  an `upstream` (the outside project it forks) then merges that branch too,
+  on top of what its targets brought; when that conflicts, the upstream is
+  passed over and named, and the rest still moves
+- `newgit pull <tracker> --upstream [--instance <name>]` — merge that
+  tracker's `upstream` alone
+  ([#489](https://github.com/Spheroman/newgit/issues/489)). Cleanly, it is
+  the commit plain `pull` makes. On a conflict the merge is left in the
+  workspace as `git merge` leaves one: Git's markers and unmerged entries
+  under the mount, `MERGE_HEAD` naming newgit's commit that moves the pin to
+  the upstream's tip. Resolve, `git add`, `git commit` (or `git merge
+  --abort`); the commit becomes a merge in the tracker whose second parent
+  is the upstream's tip, so its export pushes `<fork>` + upstream's own
+  commit. Refused with an operation in progress, staged changes, changes
+  under the mount, or the tracker unbound. A commit standing on the
+  upstream's side alone is refused at split
 - `newgit pull --remote <target>` — bring back what was merged on an export
   target (a pull request on GitHub); `newgit merge main` publishes it. A
   target rewritten since this machine last exported to it (force-pushed,
