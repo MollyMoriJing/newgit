@@ -55,6 +55,13 @@ trying changes locally, `--dev-login-secret` (or
 invited, through `POST /v1/dev/login` with `x-dev-login: <secret>`.
 `crates/newgit/tests/serve.rs` runs the whole loop that way.
 
+`NEWGIT_TRACE=1` makes the server say what each request spent its time
+on, one JSON line on stderr per step (`{"trace": "merge.finish.barrier",
+"ms": 0.3, ...}`): each API and Git request's total, a merge's `begin`,
+`finish`, and each attempt's steps, the landing batch's check, write, and
+putting in place, and a mirror pull's steps (`crates/newgit-serve/src/trace.rs`).
+As the client's `NEWGIT_TRACE` does for its calls to the remote.
+
 `GET /v1/serve/status`, for an `--admin` login's token only, says what
 fails in the background rather than in a request: the landing log's tip
 and applied mark, every stuck landing and why, and every project whose
@@ -238,9 +245,28 @@ Resolved loudly; each is reversible.
      when it narrows. A move between audiences not ordered by inclusion
      (`user:a` to `user:b`, a private instance's to the members') writes
      them into neither: they go straight into the new store once the
-     landing is written down. Nothing moves before that point, so a landing
-     refused or never written down has made nothing more readable, and one
-     written down is put in place whole (decision 8). Every store a landing
+     landing is written down. A commit copied into its store before is
+     named there by no ref until the landing moves a branch to it, but for
+     a widening: there the landing copies the tracker's refs on to the
+     wider store and what they reach, and nothing else, so the commit is
+     named at its landing ref in the old store, before the landing is
+     written down, and is carried on with them (by a replay after a crash
+     too). Its
+     history is kept by three things, not by the merger's landing ref (a
+     lost attempt drops the refs of what it made, and a narrowing places
+     into a store the landing does not borrow from): the store is
+     collected only holding the home's root, which the merge holds from
+     placing its commits until it has landed (decision 12); `git gc`
+     keeps whatever an object younger than the grace reaches, so the
+     older objects the copy stopped at stay with what it just wrote; and
+     each later attempt or merge places again under a hold of its own,
+     copying what the store lacks by then. The merger's landing ref is
+     dropped once the landing is in, after the answer. Only
+     a copy too large to make in process is Git's fetch, at a landing ref
+     in the store, which the landing deletes. Nothing moves before that
+     point, so a landing refused or never written down has made nothing
+     more readable, and one written down is put in place whole (decision
+     8). Every store a landing
      moves a tracker to is checked to be made for its audience first, so
      one in the way refuses the landing.
    - **What a tracker held before its audience narrowed stays where it
@@ -287,8 +313,14 @@ Resolved loudly; each is reversible.
    - **One hidden Git repository per server**, `<data>/landing.git`: this
      server is one shard. Each landing (a project made or deleted, a
      merge's finish, a branch made, a tracker made or moved between stores)
-     is one commit, written with `git fast-import`, objects and refs
-     fsynced; its stamp is its place in that history (1 for the first). The
+     is one commit; its stamp is its place in that history (1 for the
+     first). It is written in process: its objects as loose objects, each
+     written out and one flush of the device before any is in place, then
+     the log's `main` moved to the batch's last commit by one
+     compare-and-swap (`git update-ref`, synced), which is the commit
+     point. It is not written with `git fast-import`: for a few objects,
+     that unpacks them with a flush of the device each (eight or so a
+     landing, about 35 ms on a Mac). The
      commit's tree is the whole state, every branch's list as gitlinks
      under `<owner>/<project>/branches/<branch>/`, every tracker's store
      under `<owner>/<project>/stores/`, and the project's incarnation at
@@ -334,7 +366,8 @@ Resolved loudly; each is reversible.
    - **Group commit.** The first landing to arrive leads: it takes
      everything waiting, checks each in order against what is there and
      what the batch lands before it (lists, stores, projects, and refs),
-     writes them with one `fast-import` (each its own commit), and puts
+     writes them with one move of the log's `main` (each its own commit),
+     and puts
      them in place together, while the next ones queue behind it. When a
      batch cannot be put in place together, its landings are put in place
      one by one, so only the one at fault (and any after it on the same
@@ -700,9 +733,10 @@ Resolved loudly; each is reversible.
       pull request merged and then tagged is on `main` when its tag is
       looked for. A rooted target's tags name its tracker's commits, not
       the project's, and are ignored; so is a tag deleted there, since tags
-      never move. The pull lands nothing. It fetches the tag, composes
-      `main` as the target sees it, and reads which root commit the tagged
-      commit is the view of (the note the composition writes); an annotated
+      never move. The pull lands nothing. It fetches the tag, takes `main`
+      as the target sees it, and reads which root commit the tagged commit
+      is the view of (what the kept view's `back` says, or the note a
+      composition writes); an annotated
       tag keeps its tagger and message, without a signature. The tag is
       then made by the function a tag pushed from a project root is made by
       (`api::make_tag`), as whoever pushed it. So it ends `tagged`; or
@@ -719,8 +753,9 @@ Resolved loudly; each is reversible.
       at a later one of them, with the same annotation (made in the project
       root, then exported) is found there and ends `nothing`: its root
       commit, composed as the target sees it, is the tagged commit.
-    - **A pull lands as a merge.** The pull thread composes `main` as the
-      target sees it in a scratch repository, fetches the mirror into it
+    - **A pull lands as a merge.** The pull thread takes `main` as the
+      target sees it (its kept view, *What a pull or an export costs*) into
+      a scratch repository, fetches the mirror into it
       (offering only that view), and walks what the mirror has beyond it (nothing: our own export, ends
       `nothing`). The commits are brought in with the withheld trackers'
       files put back from their parents (`compose::bring_in`, #401's rule
@@ -791,13 +826,18 @@ Resolved loudly; each is reversible.
       client's `newgit export` makes) and pushes it, never forced. Where
       the target withholds nothing and ships exactly what the declaring
       tracker's stored rooted history is composed from, that history's tip
-      is pushed (`rooted::as_of`); otherwise the view is composed per
-      export, O(history) (*Known limits*). Before every push, every commit
+      is pushed (`rooted::as_of`); otherwise the target's view is kept
+      between exports, as a pull's are (*What a pull or an export costs*,
+      below). Before every push, every commit
       it adds is checked to hold nothing at the mount of a withheld tracker
       while that tracker is pinned there, and nothing a tracker outside
       Git owns (for a rooted target too, each path judged where the
       project's view has it, under the tracker's mount; a pull from one is
-      checked the same way); failing that, nothing is pushed. A mirror with commits
+      checked the same way); failing that, nothing is pushed. Before the
+      fetch that finds where the mirror is, the view's tip is set at a ref
+      in the scratch repository, so Git's check of what the fetch brought
+      stops at the view rather than walking a history composed elsewhere
+      (t3code's: 0.8 s of `rev-list --objects` a fetch). A mirror with commits
       `main` lacks is left as it is: the export waits for the pull, or
       says how to bring them in. Failures retry with backoff; `/state`
       says per target `up to date`, `behind` (landings since), or
@@ -805,6 +845,76 @@ Resolved loudly; each is reversible.
       A pull's commits were split with their originals in their trailers,
       so they compose back to themselves: a pull then an export is a
       fast-forward on GitHub.
+    - **What a pull or an export costs: what is new since the last**
+      (`crates/newgit-serve/src/mirror/views.rs`). A pull needs `main` as
+      the target sees it and as a reader of everything does, an export of
+      a target that withholds something the view it pushes, and composing
+      each afresh is O(history): t3code's 13k commits took three seconds a
+      view, twice a pull, for a one-line change. So what each root commit
+      composes to, for one readable set and one rule, is kept between runs
+      the way a stored rooted history keeps it (decision 10), in the store
+      of the tracker the view is rooted at, under
+      `refs/newgit/views/<tracker>/<rule>/<set key>` (outside every
+      namespace, served to nobody): a state commit whose tree maps each
+      root commit to its composition (`map/`), each view commit to the
+      root commit that made it (`back/`, what composing's note says), and
+      names the root commits whose whole history is in the map (`tips`,
+      where the next walk stops); its parent is the view of the tracker's
+      pin on `main` (every run composes the pin too), so a collection keeps
+      what `main` reaches and nothing older a run asked for. A root asked
+      for that the walk from the tips does not reach (its view collected
+      since) is walked again from the start. A run composes only
+      the root commits it has not (`compose::extend`, the same code and so
+      the same ids), notes in the scratch repository the views a split
+      there will read (`compose::note_views`), and swaps the state ref in
+      (compare-and-swap: the pull and export threads may race, and the
+      loser's composition serves its own run, unkept). The rule is each
+      caller's: an export expands a pin only when it is in its tracker's
+      own history (`checked`), a pull trusts every pin (`trusted`), and
+      they are kept apart because `main` can pin a commit its tracker's
+      branches do not hold. An instance's fork, checked for withheld work,
+      is composed in the scratch repository onto the kept view of `main`,
+      never kept. Kept only when every tracker the set reads is in that
+      store or `public` (rooted's rule: the store then holds nothing its
+      readers may not already read), and `public` trackers' pins are
+      copied in first; a set that reads anything else, a linked tracker or
+      a private store, is composed per run as before (*Known limits*).
+      **A kept view never outlives what it was kept for.** A store serves
+      any object it holds by id to whoever reads any repository in it, so
+      what a kept view reaches stays readable there until it is collected.
+      So: when a tracker leaves a store (`Repo::remove_rooted`, where its
+      stored rooted history goes), every kept view there rooted at it or
+      reading it goes too; each write checks, in its ref transaction, that
+      the tracker's `HEAD` is still in that store; and after every landing
+      the export thread sweeps the project's stores, removing each kept
+      view `main` would not write now (another store, a set or rule no
+      target asks for since a tracker stopped shipping or a target went)
+      and each whose tips are not all behind its tracker's pin on `main` as
+      it is then (a purge, `pull --remote --force` then `merge main`, or a
+      rewind). That sweep is the fast path; the guarantee is that every
+      garbage collection sweeps a home first, under the home's hold (no pin
+      moves meanwhile), whatever the mirror configuration: a project left
+      out of `--github`, or `NEWGIT_SERVE_MIRRORS=off`, is swept all the
+      same. A sweep lists the kept views and their tips before it reads
+      `main`, and a run that writes a kept view reads `main` again after
+      the write and removes what it wrote when its pin is no longer behind
+      `main`'s, so a pull that read `main` before a purge cannot keep the
+      purged line past it. A home whose `main` or definitions cannot be
+      read has every kept view removed: they are a cache. The collection
+      sweeps each store just before it collects it, judging only that
+      store's kept views (a store with none opens nothing); a sweep that
+      fails or panics removes that store's kept views instead, and the
+      collection, and the homes after it, go on, with the failure in the
+      pass's `failed` (`/v1/serve/status`). What only a
+      removed view reached goes at that collection
+      (`serve_mirror_kept_views_lifetime.rs`, `serve_mirror_kept_views_gc.rs`). The
+      first run after this composes the whole history once (t3code: 9 s);
+      after that a one-line change on t3code's mirror lands in about
+      1.7 s from delivery, of which the views are about 0.1 s and
+      `merge::begin` and `merge::finish` about 0.6 s
+      (`serve_mirror_kept_views.rs` holds the second pull and its exports
+      to walks that stop where the last did). `NEWGIT_SERVE_KEPT_VIEWS=off`
+      composes every view per run, as before.
     - **Not yet: a mirror force-pushed to purge a secret (#442).** The
       client refuses any push that would put back what a rewrite of the
       target removed (*Following a force-push* in
@@ -828,7 +938,7 @@ Resolved loudly; each is reversible.
     older stores at start), since a push's `gc --auto` knows nothing of
     what merges' landings borrow. A pass:
     - **The landing log first**, holding the leader's seat
-      (`Log::collect`): no batch's `fast-import` runs while it does, and a
+      (`Log::collect`): no batch is written while it does, and a
       landing that arrives waits and lands after it. `git repack -d
       --geometric=2` rolls up the loose objects and packs the batches
       wrote (every object of what it rolls up is kept, reachable or not)
@@ -931,13 +1041,16 @@ Resolved loudly; each is reversible.
   landing, flat, because it memoized by subtree and redid only the paths
   that changed; reusing the previous commit's subtrees for the children a
   landing did not touch is the fix, recorded on #440 with these numbers.
-- **A pull composes `main` as its target sees it, whole, and an export
-  that cannot use a stored history does too.** O(history × trackers) per
-  pull and per export of a target that withholds something (newgit's own
-  `github` target withholds `t3code`). In the background, outside every
-  hold, but a long history makes mirrors slow to follow. Keeping each
-  target's composition between runs (as decision 10 does for readable
-  sets) is the fix, with #440.
+- **A pull or export whose view reads a tracker outside the view's own
+  store is composed whole, per run.** Views are kept between runs only
+  when every tracker they read is in the store of the tracker they are
+  rooted at or in `public` (decision 11, *What a pull or an export
+  costs*). A target shipping a tracker kept in another store, a linked
+  tracker, or a pull's full view of a project with a per-user tracker in
+  Git, is composed whole each time, O(history × trackers), as every pull
+  was before. Keeping those needs somewhere no store's readers can reach
+  (a per-project repository that is never served) and its own place in
+  garbage collection.
 - **Who pushed to a mirror is the event's `pusher.name`, which is open.**
   A pull lands as that login, and a tag is made as it, by the rules a
   member with that login merges by, as the Worker does. GitHub's docs
@@ -1118,7 +1231,9 @@ Resolved loudly; each is reversible.
   landing up to the applied mark is), a project state that shows a landing
   voided after it (410), and answers nothing for a stamp from a deleted
   project of the same name.
-- **What survives power loss.** The log's objects and refs, every store's
+- **What survives power loss.** The log's objects (written in process,
+  each written out and one flush of the device before any is in place)
+  and its `main`, every store's
   objects and refs (`core.fsync=committed,reference` and
   `core.fsyncMethod=fsync` on the log and on every store, written into a
   store made before this when the server starts, so a push, which runs

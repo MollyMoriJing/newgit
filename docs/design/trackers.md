@@ -850,6 +850,65 @@ landed in `trackers.git` and came back into the project after the developer
 deleted it; and a `fetch.prune = true` in someone's Git config would have
 deleted the project repo's tracker refs that the store lacks.
 
+**A command asks Git each question once (decided).** A push, a merge or a
+`spawn --from-checkpoint` asked Git a hundred small things one process at a
+time, and on macOS the process start is most of what each costs. Every Git
+newgit starts comes from `git::command()`, and in a short-lived command
+(`newgit_core::git::reads`):
+
+- What a name resolves to (`rev-parse --verify`, `cat-file -e/-t`) and every
+  object compose and split read go to one long-lived `git cat-file
+  --batch-command` per repository. It resolves each name when asked against
+  the refs and loose objects on disk then, as a new Git would. What it
+  reads once at its start it never reads again: config, the index,
+  `objects/info/alternates`, and the packs it has open (still readable
+  after any process deletes them). So names that read the index (`:path`)
+  or config (`@{upstream}`) are left to a new Git. The `cat-file` watches
+  the repository's `objects/pack` (one `stat` per read) and is started
+  again once a pack it could have open is gone, whoever deleted it:
+  newgit's own `gc`, one a hook ran (`reference-transaction` runs on every
+  ref update), another process's. Packs only added (a fetch) are taken in
+  as they are. It is also started again after newgit writes a repository's
+  alternates itself.
+- An object read from a repository is kept for the rest of the command: an
+  id names its bytes. One read from a pack is dropped once a pack seen
+  then is gone, one read while loose once its file is, and all of them
+  when the repository at that path is another directory. Objects made but
+  not yet written are never in it.
+- A merge base of two commit ids is asked once, and answers `--is-ancestor`
+  both ways round: a commit's parents are part of its id. Only when both
+  ids are commits the repository has now (Git peels a tag's id; one may
+  have been deleted since), and not in a shallow repository, whose cut a
+  fetch moves.
+- A listing or a config read (`for-each-ref`, `config --get`, `rev-list`,
+  `notes list`) repeated with nothing written in between gets the answer Git
+  gave. Every Git that is not on the list of reads is a write, from when it
+  starts until it ends, in every repository (a push to a local path writes
+  another repository, and a hook can run anything); so is a resource's hook
+  or ready check, and every loose object newgit writes itself. No answer is
+  kept while a write is under way. Taking a lock another process also takes
+  (an instance's, the store's, a repository's fetch lock) makes every kept
+  answer old too: what that process wrote under it is read after.
+
+What another process does meanwhile: refs and objects it adds are seen by
+every read the `cat-file` answers and every read not kept; objects it
+deletes read as gone, as above (objects a repository borrows through
+alternates are the exception: the other repository's packs are not
+watched); and a read this command already made and repeats, with nothing
+written and no lock another process takes taken in between, gets the
+earlier answer, which a command cannot tell from the other process coming
+a moment later. Once a command starts a process it leaves running (a resource's
+server, on `spawn` or `undo`), it answers nothing this way for the rest of
+its run: that process can run any Git at any time. `newgit serve`, the
+commands that run for long, and the `endpoint-*` steps serve runs in shared
+stores answer nothing this way at all.
+
+Considered and refused: one ref snapshot per repository, answering every
+`for-each-ref` from it. A write lands between most reads of one repository
+(the snapshot would be read again after each), and a full listing of the
+project's 2,000 refs costs what four narrow ones do. Parsing `packed-refs`
+or objects by hand is Git's object model reimplemented.
+
 **Unbound trackers are out of the working tree, not the history (decided).**
 A tracker the instance does not bind is hidden by Git's sparse checkout:
 `tracker use` widens it, `tracker drop` narrows it, and history never changes
@@ -869,6 +928,31 @@ Deleting such a file is how it comes out, so it is never refused. Splitting
 itself only assigns paths to trackers. The limit, stated plainly: an agent
 can read anything in its workspace, so this prevents accidental leaks, not a
 malicious agent.
+
+The gate walks each commit once, not once per push (#325). A walk that
+passes records its heads (`.git/newgit-scanned`), keyed by everything the
+verdict depends on: the definitions, the paths held encrypted, the mount,
+what the walk was told to leave out (fixed commit ids only, never `--all`
+or a ref name), the repo's shallow commits, and the version of the verdict
+itself (`SCAN_RULES`, raised with any change to what a walk refuses). Only
+walks named plainly are recorded: full commit ids and `refs/…` names, since
+rev syntax (`X^!`, `A..B`) can leave history out without `--not`. Each
+commit in the walk's output is marked by two empty fields, which no path
+can produce, so no file's name can pass for a commit that passed. Nothing in
+the developer's configuration changes what the walk lists: merges are diffed
+against each parent whatever `log.diffMerges` says (`off` would print nothing
+for a merge), signatures, color, external diffs and textconv are off, output
+is UTF-8 whatever `i18n.logOutputEncoding` says, and the arguments end with
+`--`, so a ref that names nothing is an error rather than a path that narrows
+the walk to one file. It judges the objects a push sends: replace refs
+(`git replace`), which `git log` follows and `git push` does not, are ignored,
+and a repo whose history grafts rewrite is judged but never recorded. A later
+walk with the same key leaves those heads out, so it judges only commits no
+passed walk has: anything it reaches is either walked or behind a head whose
+whole history passed under the same rules. A changed key is a whole walk; a
+record naming a commit the repo no longer has is dropped and the walk is a
+whole one. It only ever narrows a walk, never answers for a commit nobody
+judged.
 
 **New work only (decided):** root's `main` — the history newgit adopted —
 is exempt, so an old committed `.env` never blocks a first push to a fresh
@@ -1492,7 +1576,8 @@ export = "inherit"       # ships inside t3code's export, wherever that goes
   where something ships takes an owner's merge, where `exports/` was
   ordinary root content.
 - **A branch there is newgit's.** With `branches = true`, an instance's
-  push exports its branch, composed for the target; nothing else is meant to
+  push exports its branch, composed for the target, when its work changed a
+  tracker the target ships (#495); nothing else is meant to
   write it, though nothing there stops anyone. It is the target's `main` plus
   the instance's own commits, whichever
   of the two was exported first: both are composed from the same root

@@ -15,7 +15,7 @@
 //! and nothing here ever holds a whole file or a whole diff in memory.
 
 use std::io::{BufRead, BufReader, Read};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -155,7 +155,7 @@ struct NumstatEntry {
     counts: Option<(usize, usize)>,
 }
 
-fn git_diff_command(args: &[&str], before: &Utf8Path, after: &Utf8Path) -> Command {
+fn git_diff_command(args: &[&str], before: &Utf8Path, after: &Utf8Path) -> crate::git::GitCommand {
     let mut command = crate::git::command();
     command
         .args([

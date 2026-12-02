@@ -1,6 +1,7 @@
 // `newgit serve` killed between writing the server's merge commit and
 // writing its landing down (#411). The merge commit was placed in root's
-// store first, as any merge's commits are, and the log never named it:
+// store first, as any merge's commits are (named there by no ref, its
+// landing ref left in the merger's landing), and the log never named it:
 //
 // - after the restart, nothing landed: main is what it was, the merge commit
 //   is on no branch, and it was never in a store a wider audience reads, so
@@ -92,22 +93,25 @@ fn killed_between_the_merge_commit_and_the_log_entry_nothing_landed() {
         a_list,
         "nothing of B landed"
     );
-    // The merge commit the server wrote: placed in root's store, at a
-    // landing ref, on no branch.
+    // The merge commit the server wrote: at its landing ref in the merger's
+    // landing (kept, since the landing never went in), placed in root's
+    // store (named there by no ref: the landing would have), on no branch.
+    let landing = project.join("landing/jack/t/root.git");
     let waiting = in_store(
         &home,
-        &devs,
+        &landing,
         &[
             "for-each-ref",
             "--format=%(objectname)",
-            "refs/namespaces/t/refs/namespaces/root/refs/newgit/landing/",
+            "refs/newgit/landing/",
         ],
     );
     let merge = waiting
         .lines()
-        .find(|commit| parents_of(&home, &devs, commit) == vec![a_root.clone(), b_root.clone()])
-        .unwrap_or_else(|| panic!("the server's merge commit was placed: {waiting}"))
+        .find(|commit| parents_of(&home, &landing, commit) == vec![a_root.clone(), b_root.clone()])
+        .unwrap_or_else(|| panic!("the server's merge commit waits in the landing: {waiting}"))
         .to_owned();
+    assert!(store_has(&devs, &merge), "and was placed in root's store");
     let main = in_store(
         &home,
         &devs,

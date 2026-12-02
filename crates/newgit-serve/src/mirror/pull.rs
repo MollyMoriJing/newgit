@@ -38,7 +38,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use camino::Utf8Path;
-use newgit_core::compose::{self, ComposeOptions, SplitError, SplitOptions};
+use newgit_core::compose::{self, SplitError, SplitOptions};
 use newgit_core::export_target::ExportTarget;
 use newgit_core::objects::{GITLINK_MODE, Objects};
 use newgit_core::tracker::TrackerDefinition;
@@ -53,6 +53,7 @@ use crate::names::{RepoRef, lineage, parse_project_key};
 use crate::server_merge::Made;
 
 use super::store::{self, Lookup, Pull};
+use super::views::{Reader, Views};
 use super::{Workbench, core, git_ok, is_ancestor, mirror_git, now};
 
 /// How often the thread looks at the queue when nothing wakes it.
@@ -414,7 +415,7 @@ fn step(app: &App, pull: &Pull) -> ApiResult<Step> {
         token: token.as_deref(),
     };
     if let Some(tag) = &pull.tag {
-        return tag_pull(app, pull, &caller, &bench, &target, &fetch, tag);
+        return tag_pull(app, pull, &caller, &project, &bench, &target, &fetch, tag);
     }
     Landing {
         app,
@@ -487,10 +488,12 @@ impl Fetch<'_> {
 /// (`api::make_tag`): never moved, and found made when it is our own export
 /// of a tag coming back as an event. An annotated tag keeps its tagger and
 /// its message.
+#[allow(clippy::too_many_arguments)]
 fn tag_pull(
     app: &App,
     pull: &Pull,
     caller: &Caller,
+    project: &ProjectContext<'_>,
     bench: &Workbench,
     target: &ExportTarget,
     fetch: &Fetch<'_>,
@@ -523,7 +526,8 @@ fn tag_pull(
         .get("root")
         .cloned()
         .ok_or_else(|| HttpError::new(409, "`main` names no root commit"))?;
-    let exported = view_of(bench, target, &pin, "refs/mirrors/view/target")?;
+    let mut views = Views::open(bench, project, "root", Reader::Target(target), false)?;
+    let exported = view_of(&mut views, &pin, "refs/mirrors/view/target")?;
 
     let fetched = fetch.run(
         "refs/mirrors/view/target",
@@ -562,10 +566,7 @@ fn tag_pull(
     };
 
     let root = if is_ancestor(dir, &commit, &exported) {
-        compose::read_root(dir, &commit)
-            .map_err(core)?
-            .filter(|(tracker, _)| tracker == "root")
-            .map(|(_, root)| root)
+        views.root_of(&commit)?
     } else {
         None
     };
@@ -599,7 +600,7 @@ fn tag_pull(
         && existing["annotation"] == annotation
         && let Some(at) = existing["list"]["root"].as_str()
         && at != root
-        && view_of(bench, target, at, "refs/mirrors/view/tagged")? == commit
+        && view_of(&mut views, at, "refs/mirrors/view/tagged")? == commit
     {
         return Ok(Step::Nothing {
             settled: false,
@@ -624,29 +625,15 @@ fn tag_pull(
     }
 }
 
-/// Root commit `root` as `target` (rooted at root) sees it: its view
-/// commit, set at `reference`.
-fn view_of(
-    bench: &Workbench,
-    target: &ExportTarget,
-    root: &str,
-    reference: &str,
-) -> ApiResult<String> {
-    let ships = |name: &str| bench.ships(target, name);
-    compose::compose(
-        bench.dir(),
-        "root",
-        &[(reference.to_owned(), root.to_owned())],
-        &ComposeOptions {
-            readable: &ships,
-            admit: None,
-        },
-    )
-    .map_err(core)?
-    .into_iter()
-    .next()
-    .and_then(|view| view.tip)
-    .ok_or_else(|| HttpError::new(409, "`root` composes to nothing"))
+/// Root commit `root` as `views`' reader sees it: its view commit, set at
+/// `reference`.
+fn view_of(views: &mut Views<'_>, root: &str, reference: &str) -> ApiResult<String> {
+    views
+        .of(&[(reference.to_owned(), root.to_owned())])?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| HttpError::new(409, "`root` composes to nothing"))
 }
 
 fn bench_project(pull: &Pull) -> ApiResult<crate::names::ProjectId> {
@@ -680,6 +667,7 @@ struct Holder {
 impl Landing<'_> {
     fn run(&self) -> ApiResult<Step> {
         let dir = self.dir;
+        let mut steps = crate::trace::steps("pull.run");
         let pin = self
             .bench
             .list
@@ -689,30 +677,28 @@ impl Landing<'_> {
         let withheld = self.bench.withheld(self.target);
         let holders = self.holders(&withheld)?;
 
-        // `main` as the target sees it, and each holder's work the same way,
-        // in one composition: composing is deterministic, so a commit that
-        // came from here is in it under the very id it has there.
-        let ships = |name: &str| self.bench.ships(self.target, name);
-        let mut tips = vec![("refs/mirrors/view/target".to_owned(), pin.clone())];
+        // `main` as the target sees it (kept between pulls, `views`), and
+        // each holder's work the same way, onto it: composing is
+        // deterministic, so a commit that came from here is in it under the
+        // very id it has there.
+        let mut views = Views::open(
+            self.bench,
+            self.project,
+            &self.at,
+            Reader::Target(self.target),
+            false,
+        )?;
+        let mut tips = Vec::new();
         for (at, holder) in holders.iter().enumerate() {
             for (n, head) in holder.heads.iter().enumerate() {
                 tips.push((format!("refs/mirrors/view/held/{at}/{n}"), head.clone()));
             }
         }
-        let views = compose::compose(
-            dir,
-            &self.at,
-            &tips,
-            &ComposeOptions {
-                readable: &ships,
-                admit: None,
-            },
-        )
-        .map_err(core)?;
-        let exported = views
-            .first()
-            .and_then(|view| view.tip.clone())
+        let (exported, held) =
+            views.with_forks(("refs/mirrors/view/target".to_owned(), pin.clone()), &tips)?;
+        let exported = exported
             .ok_or_else(|| HttpError::new(409, format!("`{}` composes to nothing", self.at)))?;
+        steps.mark("views");
 
         // Only now the mirror, offered only the view's commits as ours.
         self.fetch.ok(
@@ -730,6 +716,7 @@ impl Landing<'_> {
                 walk: Vec::new(),
             });
         }
+        steps.mark("fetch");
         let walk = lines(&git_ok(
             dir,
             &[
@@ -768,12 +755,12 @@ impl Landing<'_> {
 
         // Whose work each commit is, by what it is.
         let mut theirs: HashMap<String, (String, String)> = HashMap::new();
-        let mut at = 1;
+        let mut at = 0;
         for holder in &holders {
             for _ in &holder.heads {
-                if let Some(view) = views.get(at).and_then(|view| view.tip.clone()) {
+                if let Some(view) = held.get(at).cloned().flatten() {
                     for commit in lines(&git_ok(dir, &["rev-list", &view, "--not", &exported])?) {
-                        if let Some((_, own)) = compose::read_root(dir, &commit).map_err(core)? {
+                        if let Some(own) = views.root_of(&commit)? {
                             theirs.insert(commit, (holder.instance.clone(), own));
                         }
                     }
@@ -828,6 +815,7 @@ impl Landing<'_> {
             }
         }
 
+        steps.mark("walk_holders");
         {
             let db = self.app.db.lock();
             store::set_step(&db, self.pull.id, "landing", now())?;
@@ -846,7 +834,10 @@ impl Landing<'_> {
                 &exported,
             ],
         )?;
-        match self.land(&walk, &withheld, &pin) {
+        steps.mark("beyond");
+        let landed = self.land(&walk, &withheld, &pin, &mut views);
+        steps.mark("land");
+        match landed {
             Ok(Step::Landed { walk, .. }) => Ok(Step::Landed {
                 settled: beyond.is_empty(),
                 walk,
@@ -1086,9 +1077,11 @@ impl Landing<'_> {
         walk: &[String],
         withheld: &[TrackerDefinition],
         pin: &str,
+        views: &mut Views<'_>,
     ) -> Result<Step, LandError> {
         let dir = self.dir;
         let commit = &self.pull.commit;
+        let mut steps = crate::trace::steps("pull.land");
         // The views of here every commit from there stands on, composed
         // whole once: what `bring_in` puts the withheld files back from.
         let inside: BTreeSet<&String> = walk.iter().collect();
@@ -1098,7 +1091,7 @@ impl Landing<'_> {
                 if inside.contains(&parent) {
                     continue;
                 }
-                if let Some((_, own)) = compose::read_root(dir, &parent).map_err(core)? {
+                if let Some(own) = views.root_of(&parent)? {
                     roots.insert(own);
                 }
             }
@@ -1109,22 +1102,27 @@ impl Landing<'_> {
             .enumerate()
             .map(|(n, own)| (format!("refs/mirrors/view/full/{n}"), own.clone()))
             .collect();
-        let everything = |_: &str| true;
-        let full = compose::compose(
-            dir,
+        let mut everything = Views::open(
+            self.bench,
+            self.project,
             &self.at,
-            &tips,
-            &ComposeOptions {
-                readable: &everything,
-                admit: None,
-            },
-        )
-        .map_err(core)?;
+            Reader::Everything,
+            false,
+        )?;
+        let full = everything.of(&tips)?;
         let full_of: HashMap<String, String> = roots
             .iter()
             .zip(&full)
-            .filter_map(|(own, view)| Some((own.clone(), view.tip.clone()?)))
+            .filter_map(|(own, view)| Some((own.clone(), view.clone()?)))
             .collect();
+        // What a split here reads of them: composed elsewhere and kept,
+        // they have no note here yet.
+        let noted: Vec<(String, String)> = full_of
+            .iter()
+            .map(|(own, view)| (view.clone(), own.clone()))
+            .collect();
+        everything.note(&noted)?;
+        steps.mark("full_views");
         let main_view = full_of
             .get(pin)
             .cloned()
@@ -1133,10 +1131,14 @@ impl Landing<'_> {
             if inside.contains(&id.to_owned()) {
                 return Ok(None);
             }
-            Ok(compose::read_root(dir, id)?.and_then(|(_, own)| full_of.get(&own).cloned()))
+            let own = views
+                .root_of(id)
+                .map_err(|error| newgit_core::error::NewgitError::Unsupported(error.message))?;
+            Ok(own.and_then(|own| full_of.get(&own).cloned()))
         };
         let mapped = compose::bring_in(dir, &self.target.name, walk, withheld, &mut known)
             .map_err(refusal_or)?;
+        steps.mark("bring_in");
         let tip = mapped
             .get(commit)
             .cloned()
@@ -1160,6 +1162,7 @@ impl Landing<'_> {
             ))
             .into());
         }
+        steps.mark("outside_git");
         let bound = |_: &str| true;
         let audience = |tracker: &str| {
             self.bench
@@ -1190,6 +1193,7 @@ impl Landing<'_> {
             ))),
             SplitError::Git(error) => LandError::Failed(core(error)),
         })?;
+        steps.mark("split");
         if split.root == pin || is_ancestor(dir, &split.root, pin) {
             return Ok(Step::Nothing {
                 settled: true,
@@ -1211,7 +1215,12 @@ impl Landing<'_> {
         // The merge: from the root commit on `main` whose `at` is where the
         // mirror's history left it, to the mirror's commits on it.
         let (base, list, mut made) = if self.at == "root" {
-            let base = merge::index_of(self.project, &base_own, None)?;
+            let base = merge::index_of(
+                self.project,
+                &mut crate::readers::Readers::new(),
+                &base_own,
+                None,
+            )?;
             let mut list = base.clone();
             for (tracker, commit) in &split.index {
                 list.insert(tracker.clone(), commit.clone());
@@ -1220,25 +1229,42 @@ impl Landing<'_> {
         } else {
             self.rooted(&base_own, &split.index)?
         };
+        steps.mark("index");
+        // One reader of the scratch repository for every tracker's copy,
+        // and readers of the landings and stores the merge then reads, from
+        // placing through beginning to finishing.
+        let mut reading = merge::Reading::open(self.project)?;
+        let mut scratch = Objects::open(dir).map_err(core)?;
         for (tracker, commit) in &list {
             if base.get(tracker) == Some(commit) || made.has(tracker, commit) {
                 continue;
             }
-            self.place(tracker, commit, base.get(tracker), &mut made)?;
+            self.place(
+                &mut scratch,
+                &mut reading.readers,
+                tracker,
+                commit,
+                base.get(tracker),
+                &mut made,
+            )?;
         }
+        drop(scratch);
+        steps.mark("place");
 
         let begun = {
             let db = self.app.db.lock();
             let project = ProjectContext::load(self.app, &db, self.caller, &self.project.id)?;
-            merge::begin(
+            merge::begin_reading(
                 &project,
                 &db,
                 self.caller,
                 "main",
                 merge::Begin::new(base.clone(), list.clone()),
                 "",
+                &mut reading.readers,
             )
         };
+        steps.mark("begin");
         let writes: Vec<String> = match begun {
             Ok(answer) => serde_json::from_value(answer.body["writes"].clone()).unwrap_or_default(),
             Err(error) => return Err(self.answered(error)),
@@ -1262,7 +1288,7 @@ impl Landing<'_> {
         let finished = {
             let db = self.app.db.lock();
             let project = ProjectContext::load(self.app, &db, self.caller, &self.project.id)?;
-            merge::finish(
+            merge::finish_reading(
                 &project,
                 db,
                 self.caller,
@@ -1270,8 +1296,10 @@ impl Landing<'_> {
                 &base,
                 &list,
                 Some(&moves),
+                Some(reading),
             )
         };
+        steps.mark("finish");
         match finished {
             Ok(_) => {
                 made.landed();
@@ -1318,7 +1346,12 @@ impl Landing<'_> {
             ))
             .into());
         };
-        let base = merge::index_of(self.project, &base_root, None)?;
+        let base = merge::index_of(
+            self.project,
+            &mut crate::readers::Readers::new(),
+            &base_root,
+            None,
+        )?;
         let mut list = base.clone();
         for (tracker, commit) in index {
             list.insert(tracker.clone(), commit.clone());
@@ -1369,51 +1402,30 @@ impl Landing<'_> {
     }
 
     /// `commit` and what it adds over `old` (and over its tracker's branches)
-    /// into the pusher's landing for `tracker`: the one place a merge's
-    /// commits wait before the landing puts them in a store.
+    /// into the pusher's landing for `tracker`, at its landing ref: the one
+    /// place a merge's commits wait before the landing puts them in a store
+    /// ([`crate::repos::bring_into_landing`]: copied in process from
+    /// `scratch`, checked whole, or the pack `commit ^old ^<branches>`).
     fn place(
         &self,
+        scratch: &mut Objects,
+        readers: &mut crate::readers::Readers,
         tracker: &str,
         commit: &str,
         old: Option<&String>,
         made: &mut Made,
     ) -> ApiResult<()> {
-        let mut revs = format!("{commit}\n");
-        if let Some(old) = old {
-            revs.push_str(&format!("^{old}\n"));
-        }
-        for (_, head) in self.project.tracker(tracker).list_refs("refs/heads/")? {
-            revs.push_str(&format!("^{head}\n"));
-        }
-        let pack = crate::repos::git_timed(
-            self.dir,
-            &["pack-objects", "--revs", "--stdout", "-q"],
-            Some(revs.as_bytes()),
-            crate::server_merge::GIT_LIMIT,
-        )?;
-        if !pack.status.success() {
-            return Err(HttpError::internal(format!(
-                "packing {commit} for `{tracker}`: {}",
-                String::from_utf8_lossy(&pack.stderr).trim()
-            )));
-        }
-        let landing = self
-            .project
-            .tracker(tracker)
-            .open_landing(&self.pull.pusher)?;
-        let indexed = crate::repos::git_timed(
-            &landing,
-            &["index-pack", "--stdin", "--fix-thin", "--strict"],
-            Some(&pack.stdout),
-            crate::server_merge::GIT_LIMIT,
-        )?;
-        if !indexed.status.success() {
-            return Err(HttpError::internal(format!(
-                "indexing {commit} into `{tracker}`'s landing: {}",
-                String::from_utf8_lossy(&indexed.stderr).trim()
-            )));
-        }
-        made.wait(&landing, tracker, commit)
+        let repo = self.project.tracker(tracker);
+        let landing = repo.open_landing(&self.pull.pusher)?;
+        let mut not: Vec<String> = old.into_iter().cloned().collect();
+        not.extend(
+            repo.list_refs("refs/heads/")?
+                .into_iter()
+                .map(|(_, head)| head),
+        );
+        crate::repos::bring_into_landing(self.dir, scratch, readers, &landing, commit, &not)?;
+        made.named(&landing, tracker, commit);
+        Ok(())
     }
 
     /// What a refusal from `merge` means for a pull: the same refusal, with

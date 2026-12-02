@@ -387,6 +387,7 @@ impl MetadataStore {
             .map_err(|source| NewgitError::io(path, source))?;
         file.lock()
             .map_err(|source| NewgitError::io(path, source))?;
+        crate::git::reads::lock_taken();
         Ok(file)
     }
 

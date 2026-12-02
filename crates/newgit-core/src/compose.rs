@@ -177,6 +177,18 @@ pub fn pins_in(objects: &mut Objects, tree: &str) -> Result<BTreeMap<String, Str
         .collect())
 }
 
+/// The commit root commit `root` pins tracker `id` at, through each tracker
+/// it is mounted inside: `t3code__repos` is `repos` in the commit `t3code`'s
+/// pin names, not a pin of root's own. `None` where any of them pins nothing.
+pub fn pin_at(objects: &mut Objects, root: &str, id: &str) -> Option<String> {
+    let mut commit = root.to_owned();
+    for name in id.split(crate::tracker::ID_SEPARATOR) {
+        let tree = objects.commit(&commit).ok()?.tree;
+        commit = pins_in(objects, &tree).ok()?.remove(name)?;
+    }
+    Some(commit)
+}
+
 /// The tree holding the definitions of what `tree` mounts: its own
 /// `.newgit/trackers/` before `access` is carved, or the root of the pinned
 /// child that is mounted there (`access`, which says so in its own
@@ -374,6 +386,10 @@ struct Composer<'a> {
     composing: Vec<String>,
     notes: Vec<(String, String)>,
     canonical: Vec<(String, String)>,
+    /// View commit made here → its parents and its generation (one more
+    /// than its highest parent's). Ancestry among them is answered from
+    /// this, without asking Git once per merge (#325).
+    made: HashMap<String, (Vec<String>, u32)>,
 }
 
 /// Compose the views rooted at tracker `root`, one per `(view ref, root
@@ -543,6 +559,7 @@ impl<'a> Composer<'a> {
             composing: Vec::new(),
             notes: Vec::new(),
             canonical: Vec::new(),
+            made: HashMap::new(),
         })
     }
 
@@ -822,8 +839,49 @@ impl Composer<'_> {
             .push((id.clone(), format!("{name} {}\n", commit.id)));
         self.expanded
             .insert(commit.id.clone(), mounts.keys().cloned().collect());
+        self.note_made(&id, parents);
         self.views.insert(commit.id.clone(), Composed { id, tree });
         Ok(())
+    }
+
+    /// Remember view commit `id`, made here on `parents`. A parent this
+    /// composition did not make (one an extension preloaded) leaves `id`
+    /// out, so a question about it goes to Git.
+    fn note_made(&mut self, id: &str, parents: Vec<String>) {
+        let mut generation = 0;
+        for parent in &parents {
+            match self.made.get(parent) {
+                Some((_, parent_generation)) => {
+                    generation = generation.max(parent_generation + 1);
+                }
+                None => return,
+            }
+        }
+        self.made.insert(id.to_owned(), (parents, generation));
+    }
+
+    /// Whether view commit `ancestor` is behind view commit `descendant`,
+    /// when both were made here: `None` otherwise. A commit's generation is
+    /// above every ancestor's, so the walk never goes below `ancestor`'s.
+    fn made_ancestry(&self, ancestor: &str, descendant: &str) -> Option<bool> {
+        let (_, floor) = self.made.get(ancestor)?;
+        self.made.get(descendant)?;
+        let mut stack = vec![descendant];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if current == ancestor {
+                return Some(true);
+            }
+            if !seen.insert(current) {
+                continue;
+            }
+            let (parents, generation) = self.made.get(current)?;
+            if generation <= floor {
+                continue;
+            }
+            stack.extend(parents.iter().map(String::as_str));
+        }
+        Some(false)
     }
 
     /// The child commit holding the work of a split commit that changed
@@ -882,7 +940,6 @@ impl Composer<'_> {
     /// The tracker commit among `parents` whose view has `tree` and is ahead
     /// of every other parent's, if there is one: a merge adding nothing to it.
     fn empty_merge(&mut self, parents: &[String], tree: &str) -> Result<Option<String>> {
-        self.objects.flush()?;
         for candidate in parents {
             let view = self.views[candidate].clone();
             if view.tree != tree {
@@ -890,8 +947,15 @@ impl Composer<'_> {
             }
             let mut ahead = true;
             for other in parents {
-                let other = &self.views[other].id;
-                ahead &= other == &view.id || is_ancestor(self.objects.repo(), other, &view.id)?;
+                let other = self.views[other].id.clone();
+                ahead &= other == view.id
+                    || match self.made_ancestry(&other, &view.id) {
+                        Some(known) => known,
+                        None => {
+                            self.objects.flush()?;
+                            is_ancestor(self.objects.repo(), &other, &view.id)?
+                        }
+                    };
             }
             if ahead {
                 return Ok(Some(candidate.clone()));
@@ -1141,6 +1205,18 @@ pub fn read_root(repo: &Utf8Path, view: &str) -> Result<Option<(String, String)>
         .lines()
         .find_map(|line| line.split_once(' '))
         .map(|(tracker, commit)| (tracker.to_owned(), commit.to_owned())))
+}
+
+/// Note each of `views`, `(view commit, root commit)`, with the root commit
+/// of tracker `root` it stands for, as [`compose`] notes what it makes: for
+/// view commits composed earlier and kept (by [`extend`], which writes no
+/// notes), so that [`read_root`] and [`split`] in `repo` know them.
+pub fn note_views(repo: &Utf8Path, root: &str, views: &[(String, String)]) -> Result<()> {
+    let notes: Vec<(String, String)> = views
+        .iter()
+        .map(|(view, commit)| (view.clone(), format!("{root} {commit}\n")))
+        .collect();
+    write_notes(repo, NOTES_REF, "compose", &notes)
 }
 
 // ── Split ────────────────────────────────────────────────────────────────
@@ -1471,6 +1547,10 @@ struct Splitter<'a> {
     own: HashSet<String>,
     /// Root commits found behind a settled one.
     behind_settled: HashSet<String>,
+    /// Every commit behind a settled root commit, when [`Self::root_of`]
+    /// has walked them: [`Self::own`] answers from it, where each root
+    /// asked was a walk of its own (#325).
+    settled_history: Option<HashSet<String>>,
     view_trees: HashMap<String, String>,
     /// View commit → the blob of its canonical note; read once.
     canonical: Option<HashMap<String, String>>,
@@ -1578,6 +1658,7 @@ impl<'a> Splitter<'a> {
             by_trailer: None,
             own: HashSet::new(),
             behind_settled: HashSet::new(),
+            settled_history: None,
             view_trees: HashMap::new(),
             canonical: None,
             made: Vec::new(),
@@ -1675,6 +1756,9 @@ impl<'a> Splitter<'a> {
             }
             self.root_history = Some(commits);
             self.by_trailer = Some(by_trailer);
+            if !self.options.settled.is_empty() {
+                self.settled_history = Some(settled);
+            }
         }
         if let Some(root) = self
             .by_trailer
@@ -1707,8 +1791,23 @@ impl<'a> Splitter<'a> {
         if self.own.contains(root) {
             return Ok(true);
         }
-        // One walk answers for every root commit behind this one.
+        if self.options.settled.iter().any(|settled| settled == root) {
+            self.behind_settled.insert(root.to_owned());
+            return Ok(false);
+        }
         let repo = self.objects.repo().to_path_buf();
+        // `rev-list <root> --not <settled>` lists nothing exactly when
+        // `root` is behind a settled commit.
+        if let Some(settled) = &self.settled_history {
+            let mine = !settled.contains(root);
+            if mine {
+                self.own.insert(root.to_owned());
+            } else {
+                self.behind_settled.insert(root.to_owned());
+            }
+            return Ok(mine);
+        }
+        // One walk answers for every root commit behind this one.
         let mut args = vec!["rev-list", root, "--not"];
         args.extend(self.options.settled.iter().map(String::as_str));
         let listed = git(&repo, &args)?;
@@ -2565,64 +2664,6 @@ pub fn find_outside_git(
     find_outside_git_under(repo, rev_list, env, all, None)
 }
 
-/// The first `(commit, path)` among `rev_list`'s commits that adds or
-/// changes a path in `held` (each judged where the view has it, under
-/// `mount`, and compared case-folded): content this machine has held encrypted, about to be pushed
-/// through Git as it is (#338). Nothing to walk when `held` is empty.
-pub fn find_held_sealed(
-    repo: &Utf8Path,
-    rev_list: &[&str],
-    env: &[(String, String)],
-    held: &crate::tracker_repo::HeldSealed,
-    mount: Option<&Utf8Path>,
-) -> Result<Option<(String, String)>> {
-    if held.is_empty() {
-        return Ok(None);
-    }
-    // `--root`: a root commit's paths are listed whatever `log.showRoot`
-    // the developer's config sets.
-    let mut args = vec![
-        "log",
-        "--root",
-        "-m",
-        "--no-renames",
-        "--name-only",
-        "--diff-filter=d",
-        "-z",
-        "--format=%x01%H",
-    ];
-    args.extend_from_slice(rev_list);
-    let output = run(
-        crate::git::command()
-            .arg("-C")
-            .arg(repo.as_str())
-            .args(&args)
-            .envs(env.iter().map(|(key, value)| (key, value))),
-        "git log",
-        None,
-    )?;
-    let output = String::from_utf8_lossy(&output);
-    let mut commit = String::new();
-    for field in output.split('\0') {
-        let field = field.trim_start_matches('\n');
-        if let Some(id) = field.strip_prefix('\x01') {
-            commit = id.to_owned();
-            continue;
-        }
-        if field.is_empty() {
-            continue;
-        }
-        let field = match mount {
-            Some(mount) if mount.as_str() != "." => format!("{mount}/{field}"),
-            _ => field.to_owned(),
-        };
-        if held.holds(&field) {
-            return Ok(Some((commit, field)));
-        }
-    }
-    Ok(None)
-}
-
 /// [`find_outside_git`] over a tracker's own history, whose files sit at
 /// `mount` in the view: each path is judged, and reported, where the view
 /// has it. What an import, a rooted export, and a pull from one check.
@@ -2660,21 +2701,7 @@ fn find_outside_git_walk(
     mount: Option<&Utf8Path>,
     merges: &str,
 ) -> Result<Option<(String, String, String)>> {
-    // Each commit starts with \x01 — no path holds that byte, so a file
-    // named like a commit id cannot be mistaken for one. `--root`: a root
-    // commit's paths are listed whatever `log.showRoot` the developer's
-    // config sets.
-    let mut args = vec![
-        "log",
-        "--root",
-        merges,
-        "--no-renames",
-        "--name-only",
-        "--diff-filter=d",
-        "-z",
-        "--format=%x01%H",
-    ];
-    args.extend_from_slice(rev_list);
+    let args = outgoing_walk(merges, rev_list, &[]);
     let output = run(
         crate::git::command()
             .arg("-C")
@@ -2685,25 +2712,253 @@ fn find_outside_git_walk(
         None,
     )?;
     let output = String::from_utf8_lossy(&output);
-    let mut commit = String::new();
-    for field in output.split('\0') {
-        let field = field.trim_start_matches('\n');
-        if let Some(id) = field.strip_prefix('\x01') {
-            commit = id.to_owned();
-            continue;
-        }
-        if field.is_empty() {
-            continue;
-        }
-        let field = match mount {
-            Some(mount) if mount.as_str() != "." => format!("{mount}/{field}"),
-            _ => field.to_owned(),
-        };
-        if let Some(owner) = owner_of(all, Utf8Path::new(&field)).filter(|owner| !owner.git) {
-            return Ok(Some((commit, field, owner.name.clone())));
+    for commit in parse_log(&output)? {
+        for path in commit.paths {
+            let path = match mount {
+                Some(mount) if mount.as_str() != "." => format!("{mount}/{path}"),
+                _ => path.to_owned(),
+            };
+            if let Some(owner) = owner_of(all, Utf8Path::new(&path)).filter(|owner| !owner.git) {
+                return Ok(Some((commit.id.to_owned(), path, owner.name.clone())));
+            }
         }
     }
     Ok(None)
+}
+
+/// The `git log` (its arguments after `git -C <repo>`) of every walk of
+/// outgoing commits here: `rev_list`, each merge diffed as `merges` says
+/// (`-m` against each parent, `-c` combined), and the commits in `passed`
+/// left out. One place, so no walk can drift from the others.
+///
+/// Nothing in the developer's configuration may change what it lists:
+/// - `log.diffMerges=off` (or `none`) has `-m` print nothing for a merge,
+///   so a merge adding a secret of its own would pass, and be recorded as
+///   passed. Pinned to `separate`, what `-m` means; a Git that predates the
+///   key ignores it.
+/// - `log.showSignature` prints a signature's status before its commit.
+/// - Color, an external diff, and textconv do not belong in a list of names.
+/// - `--root`: a root commit's paths are listed whatever `log.showRoot` says.
+/// - It ends with `--`, so every argument is a revision: one that names
+///   nothing (a ref since deleted) is an error, never a path that limits
+///   the walk to one file.
+/// - `--no-replace-objects`: the walk judges the objects a push sends.
+///   `git log` follows `refs/replace/*` (and `GIT_REPLACE_REF_BASE`), and
+///   `git push` packs the originals, so a commit replaced by a copy without
+///   its `.env` would pass, and be recorded as passed, while the `.env` went
+///   out. (Grafts, which a push honours too, keep a walk from being
+///   recorded: [`crate::scanned::key`].)
+/// - `i18n.logOutputEncoding=UTF-8`: in UTF-16 or UTF-32 no walk could be
+///   read, and nothing could be pushed.
+fn outgoing_walk<'a>(merges: &'a str, rev_list: &[&'a str], passed: &'a [String]) -> Vec<&'a str> {
+    let mut args = vec![
+        "--no-replace-objects",
+        "-c",
+        "log.diffMerges=separate",
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
+        "log",
+        "--no-show-signature",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--root",
+        merges,
+        "--no-renames",
+        "--name-only",
+        "--diff-filter=d",
+        "-z",
+        LOG_FORMAT,
+    ];
+    args.extend_from_slice(rev_list);
+    if !passed.is_empty() && !rev_list.contains(&"--not") {
+        args.push("--not");
+    }
+    args.extend(passed.iter().map(String::as_str));
+    args.push("--");
+    args
+}
+
+/// How the walks of outgoing commits here have `git log` mark each commit:
+/// two NULs, then its id and its parents' ids. Under `-z` a path is never
+/// empty, so two empty fields in a row only ever come before a commit,
+/// whatever bytes a file's name holds: no name can pass for a commit, and
+/// so none can be recorded as one that passed (`crate::scanned`).
+const LOG_FORMAT: &str = "--format=%x00%x00%H %P";
+
+/// One commit of a walk in [`LOG_FORMAT`]: its id, its parents, and the
+/// paths `--name-only` listed for it.
+struct Logged<'a> {
+    id: &'a str,
+    parents: Vec<&'a str>,
+    paths: Vec<&'a str>,
+}
+
+/// The commits of `git log -z --name-only` output in [`LOG_FORMAT`]. Any
+/// output of another shape is an error, never a guess: what is not read
+/// is not judged.
+fn parse_log(output: &str) -> Result<Vec<Logged<'_>>> {
+    let unexpected = |why: &str| NewgitError::SourceCommand {
+        command: "git log".to_owned(),
+        stderr: format!("unexpected output from the outgoing walk: {why}"),
+    };
+    let mut commits: Vec<Logged<'_>> = Vec::new();
+    let mut empty = 0;
+    let mut first_path = false;
+    for field in output.split('\0') {
+        if field.is_empty() {
+            empty += 1;
+            continue;
+        }
+        let after = std::mem::replace(&mut empty, 0);
+        if after >= 2 {
+            let mut ids = field.split(' ').filter(|id| !id.is_empty());
+            let id = ids
+                .next()
+                .ok_or_else(|| unexpected("a commit with no id"))?;
+            let parents: Vec<&str> = ids.collect();
+            if !is_commit_id(id) || !parents.iter().all(|parent| is_commit_id(parent)) {
+                return Err(unexpected("a commit header that is not commit ids"));
+            }
+            commits.push(Logged {
+                id,
+                parents,
+                paths: Vec::new(),
+            });
+            first_path = true;
+            continue;
+        }
+        let first = std::mem::take(&mut first_path);
+        // Between a commit's header and its paths Git puts one newline, or,
+        // for a merge's combined diff (`-c`), one more NUL: that lone empty
+        // field, and only there.
+        if after == 1 && !first {
+            return Err(unexpected("a path after a lone separator"));
+        }
+        let commit = commits
+            .last_mut()
+            .ok_or_else(|| unexpected("a path before any commit"))?;
+        let path = if first && after == 0 {
+            field.strip_prefix('\n').unwrap_or(field)
+        } else {
+            field
+        };
+        if !path.is_empty() {
+            commit.paths.push(path);
+        }
+    }
+    Ok(commits)
+}
+
+/// A full commit id.
+fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The version of what [`scan_outgoing`] refuses, in every key of the
+/// record of passed walks ([`crate::scanned`]). Raise it with any change to
+/// the verdict: what a walk lists, how its output is read, or what a path
+/// is judged by. A record made under older rules then stands for nothing.
+pub const SCAN_RULES: u32 = 4;
+
+/// What [`scan_outgoing`] found: the first commit, in `git log` order, to
+/// add or change a path held encrypted here, and the first to add or change
+/// a file a tracker outside Git owns.
+#[derive(Debug, Default)]
+pub struct Outgoing {
+    /// `(commit, path)`.
+    pub held_sealed: Option<(String, String)>,
+    /// `(commit, path, owner)`, as [`find_outside_git_under`] reports it.
+    pub outside_git: Option<(String, String, String)>,
+}
+
+/// The first `(commit, path)` among `rev_list`'s commits that adds or
+/// changes a path in `held` (each judged where the view has it, under
+/// `mount`, and compared case-folded): content this machine has held
+/// encrypted, about to be pushed through Git as it is (#338). With it, what
+/// [`find_outside_git_under`] finds, from the same walk: two questions, one
+/// walk, each answer the one its own walk would give.
+///
+/// A walk that passes records its heads ([`crate::scanned`]), and a later
+/// one with the same rules leaves them out: what is behind them has been
+/// judged already, so only new commits are walked. A record naming a
+/// commit `repo` no longer has is forgotten, and the walk is a whole one.
+pub fn scan_outgoing(
+    repo: &Utf8Path,
+    rev_list: &[&str],
+    env: &[(String, String)],
+    all: &[TrackerDefinition],
+    held: &crate::tracker_repo::HeldSealed,
+    mount: Option<&Utf8Path>,
+) -> Result<Outgoing> {
+    let key = crate::scanned::key(repo, rev_list, env, all, held, mount);
+    let passed = key
+        .as_deref()
+        .map(|key| crate::scanned::heads(repo, key))
+        .unwrap_or_default();
+    // The heads of what was walked are the commits no other walked commit
+    // names as a parent ([`LOG_FORMAT`] carries the parents).
+    let walk = |passed: &[String]| {
+        let args = outgoing_walk("-m", rev_list, passed);
+        run(
+            crate::git::command()
+                .arg("-C")
+                .arg(repo.as_str())
+                .args(&args)
+                .envs(env.iter().map(|(key, value)| (key, value))),
+            "git log",
+            None,
+        )
+    };
+    // A recorded head the repo no longer has fails the walk: walked whole,
+    // and the record forgotten, when that is why. A revision of the caller's
+    // that names nothing fails either way, and leaves the record as it is.
+    let output = match walk(&passed) {
+        Err(_) if !passed.is_empty() => {
+            let output = walk(&[])?;
+            crate::scanned::forget(repo);
+            output
+        }
+        output => output?,
+    };
+    let output = String::from_utf8_lossy(&output);
+    let mut found = Outgoing::default();
+    // The verdict: raise `SCAN_RULES` with any change from here down to
+    // what is recorded.
+    let commits = parse_log(&output)?;
+    for commit in &commits {
+        for path in &commit.paths {
+            let path = match mount {
+                Some(mount) if mount.as_str() != "." => format!("{mount}/{path}"),
+                _ => (*path).to_owned(),
+            };
+            if found.held_sealed.is_none() && !held.is_empty() && held.holds(&path) {
+                found.held_sealed = Some((commit.id.to_owned(), path.clone()));
+            }
+            if found.outside_git.is_none()
+                && let Some(owner) = owner_of(all, Utf8Path::new(&path)).filter(|owner| !owner.git)
+            {
+                found.outside_git = Some((commit.id.to_owned(), path, owner.name.clone()));
+            }
+        }
+    }
+    if let Some(key) = key
+        && found.held_sealed.is_none()
+        && found.outside_git.is_none()
+    {
+        let parents: HashSet<&str> = commits
+            .iter()
+            .flat_map(|commit| commit.parents.iter().copied())
+            .collect();
+        let mut heads: Vec<String> = Vec::new();
+        for commit in &commits {
+            if !parents.contains(commit.id) && !heads.iter().any(|head| head == commit.id) {
+                heads.push(commit.id.to_owned());
+            }
+        }
+        crate::scanned::record(repo, &key, &heads);
+    }
+    Ok(found)
 }
 
 /// Note every `(commit, note)` in one notes commit on `notes_ref` — one

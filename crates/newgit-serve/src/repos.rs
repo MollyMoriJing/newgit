@@ -134,7 +134,7 @@ pub const DURABLE_FSYNC: &str = "committed,reference";
 /// Git run against the repository at `dir`, syncing what it writes
 /// ([`DURABLE_FSYNC`]) whatever the repository's own config says.
 pub fn git_command(dir: &Utf8Path) -> Command {
-    let mut command = newgit_core::git::command();
+    let mut command = newgit_core::git::command().into_std();
     command
         .args(["-c", &format!("core.fsync={DURABLE_FSYNC}")])
         .args(["-c", "core.fsyncMethod=fsync"])
@@ -848,7 +848,10 @@ impl Repo {
 
     /// Remove this tracker's stored rooted history from this store, which it
     /// has left: its served namespace and its state ref (`rooted`). Composed
-    /// again where it is now, on the next read or in the background.
+    /// again where it is now, on the next read or in the background. And
+    /// every mirror view kept here that is rooted at it or reads it
+    /// (`mirror::views`), for the same reason: what it reaches was kept for
+    /// this store's readers.
     fn remove_rooted(&self) -> ApiResult<()> {
         let Some(tracker) = self
             .namespace
@@ -857,6 +860,7 @@ impl Repo {
         else {
             return Ok(());
         };
+        crate::mirror::views::remove_reading(&self.dir(), tracker)?;
         let mut refs = list_refs(&self.dir(), &crate::rooted::prefix(tracker))?;
         refs.extend(list_refs(&self.dir(), &crate::rooted::state_ref(tracker))?);
         if refs.is_empty() {
@@ -1196,9 +1200,13 @@ impl Repo {
     /// is not yet (it is checked to be for its own audience). One already in
     /// the store, or never sent, is left alone.
     pub fn take_landing(&self, login: &str, commit: &str, borrow: &Repo) -> ApiResult<()> {
-        if let Some((landing, reference)) =
-            self.place(&mut crate::readers::Readers::new(), login, commit, borrow)?
-        {
+        if let Some((landing, reference)) = self.place(
+            &mut crate::readers::Readers::new(),
+            login,
+            commit,
+            borrow,
+            false,
+        )? {
             git(&landing, &["update-ref", "-d", &reference])?;
         }
         Ok(())
@@ -1206,23 +1214,55 @@ impl Repo {
 
     /// [`Self::take_landing`], reading through `readers`, but leaving the
     /// landing's own ref for the caller to drop (once it holds nothing):
-    /// `(landing, ref)`, when the commit waited there. What the store lacks
-    /// is copied in process, synced before its ref is set; a copy too large
-    /// for that ([`newgit_core::objects::COPY_LIMIT`]) is Git's fetch.
+    /// `(landing, ref)`, when the commit waited there or the store has it
+    /// already (dropping a ref that is not there does nothing). What the
+    /// store lacks
+    /// is copied in process, synced before this answers, and named by no
+    /// ref of the store's: the landing that moves a branch to the commit
+    /// names it. Until then nothing collects the store under it (the
+    /// collection holds the home's root, as a merge does from placing to
+    /// landing); after a landing that did not happen, `git gc` keeps what
+    /// any object younger than its grace reaches, so the older objects
+    /// this copy stopped at stay with what it wrote, and a later placement
+    /// copies again whatever the store lacks by then. A copy too large
+    /// for that ([`newgit_core::objects::COPY_LIMIT`]) is Git's fetch, at
+    /// the store's landing ref, which the landing deletes.
+    ///
+    /// `carried`: the landing moves this tracker on to a wider store
+    /// (a widening), which copies the tracker's refs there and what they
+    /// reach (`Repo::copy_to`), and nothing else. So the commit is named at
+    /// its landing ref in this store too, whether it was copied or the store
+    /// had it, before the landing is written down: the move, and its replay
+    /// after a crash, carries it on with the rest, and the new store never
+    /// has a branch naming a commit it lacks.
     pub fn place(
         &self,
         readers: &mut crate::readers::Readers,
         login: &str,
         commit: &str,
         borrow: &Repo,
+        carried: bool,
     ) -> ApiResult<Option<(Utf8PathBuf, String)>> {
         let landing = self.landing_dir(login)?;
         let reference = format!("refs/newgit/landing/{commit}");
+        let store = self.dir();
+        let name = |store: &Utf8Path| -> ApiResult<()> {
+            if carried {
+                checked(store, &["update-ref", &self.full(&reference), commit])?;
+            }
+            Ok(())
+        };
+        // Asked of the store first, whose reader a merge has open: one it
+        // has needs nothing copied, and its landing ref (if it has one) is
+        // the caller's to drop.
+        if readers.has_commit(&store, commit) {
+            name(&store)?;
+            return Ok(store_exists(&landing).then_some((landing, reference)));
+        }
         if readers.head(&landing, &reference).is_none() {
             return Ok(None);
         }
-        let store = self.dir();
-        if !readers.has_commit(&store, commit) {
+        {
             create_store(&store, &self.store)?;
             let alternates = landing.join("objects/info/alternates");
             let before = std::fs::read(&alternates).ok();
@@ -1235,10 +1275,11 @@ impl Repo {
                 into.set_durable(true);
                 into.copy_reachable(from, commit)?
             };
-            let refspec = format!("+{reference}:{}", self.full(&reference));
-            let output = match copied {
-                Some(_) => git(&store, &["update-ref", &self.full(&reference), commit])?,
-                None => git(
+            if copied.is_some() {
+                name(&store)?;
+            } else {
+                let refspec = format!("+{reference}:{}", self.full(&reference));
+                let output = git(
                     &store,
                     &[
                         "fetch",
@@ -1248,18 +1289,104 @@ impl Repo {
                         landing.as_str(),
                         &refspec,
                     ],
-                )?,
-            };
-            if !output.status.success() {
-                return Err(HttpError::internal(format!(
-                    "bring {commit} from {landing} into {store} ({}): {}",
-                    self.namespace,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
+                )?;
+                if !output.status.success() {
+                    return Err(HttpError::internal(format!(
+                        "bring {commit} from {landing} into {store} ({}): {}",
+                        self.namespace,
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )));
+                }
             }
         }
         Ok(Some((landing, reference)))
     }
+}
+
+/// `commit` brought from the repository at `from` (read through
+/// `from_objects`) into the merge's landing at `landing`, at its landing ref,
+/// with everything it reaches that the branches of the store the landing
+/// borrows from (its alternate refs) do not: what a pack of `commit
+/// ^<not>…` carries, `not` being the commits those branches and the
+/// tracker's old commit name.
+///
+/// Copied in process first ([`Objects::copy_reachable`], every object
+/// synced before any is in place), which stops at whatever object the
+/// landing or its store has, reachable or not. One no ref reaches can be
+/// collected (the landing does not hold its home's root), before the
+/// landing ref names the commit or after a lost attempt drops it, so the
+/// copy alone may leave the commit with part of its history gone, and a
+/// copy asked again finds the commit there and writes nothing. So once the
+/// ref is set (from then on the collection keeps what it reaches through
+/// the store, `gc.recentObjectsHook`), `git rev-list --objects` past the
+/// alternate refs checks that all of it is there, and when it is not, or
+/// the copy is too large to make in process, the pack `commit ^<not>…` is
+/// indexed into the landing (`--fix-thin`), as it always was.
+pub fn bring_into_landing(
+    from: &Utf8Path,
+    from_objects: &mut newgit_core::objects::Objects,
+    readers: &mut crate::readers::Readers,
+    landing: &Utf8Path,
+    commit: &str,
+    not: &[String],
+) -> ApiResult<()> {
+    let copied = {
+        let into = readers.at(landing)?;
+        into.set_durable(true);
+        into.copy_reachable(from_objects, commit)?
+    };
+    let reference = crate::merge::landing_ref(commit);
+    if copied.is_some() {
+        checked(landing, &["update-ref", &reference, commit])?;
+        let whole = git_timed(
+            landing,
+            &[
+                "rev-list",
+                "--objects",
+                "--quiet",
+                commit,
+                "--not",
+                "--alternate-refs",
+            ],
+            None,
+            crate::server_merge::GIT_LIMIT,
+        )?;
+        if whole.status.success() {
+            return Ok(());
+        }
+    }
+    let mut revs = format!("{commit}\n");
+    for commit in not {
+        revs.push_str(&format!("^{commit}\n"));
+    }
+    let pack = git_timed(
+        from,
+        &["pack-objects", "--revs", "--stdout", "-q"],
+        Some(revs.as_bytes()),
+        crate::server_merge::GIT_LIMIT,
+    )?;
+    if !pack.status.success() {
+        return Err(HttpError::internal(format!(
+            "packing {commit}: {}",
+            String::from_utf8_lossy(&pack.stderr).trim()
+        )));
+    }
+    let indexed = git_timed(
+        landing,
+        &["index-pack", "--stdin", "--fix-thin", "--strict"],
+        Some(&pack.stdout),
+        crate::server_merge::GIT_LIMIT,
+    )?;
+    if !indexed.status.success() {
+        return Err(HttpError::internal(format!(
+            "indexing {commit} into {landing}: {}",
+            String::from_utf8_lossy(&indexed.stderr).trim()
+        )));
+    }
+    // What the reader saw of the landing is behind the pack.
+    readers.forget(landing);
+    checked(landing, &["update-ref", &reference, commit])?;
+    Ok(())
 }
 
 /// What [`Repo::copy_to`] copied, for [`Repo::finish_move`].

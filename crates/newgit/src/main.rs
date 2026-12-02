@@ -839,7 +839,43 @@ fn relative_to(here: &str, id: &str) -> String {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
+    // One maintenance pass per repo, at the end, in place of Git's after
+    // every fetch: a push fetched into the project repo eight times and ran
+    // it eight times (#325). Not for what runs for long, whose end may be
+    // hours away.
+    let defers = !matches!(
+        cli.command,
+        Command::Serve(_) | Command::Run(_) | Command::Start { .. } | Command::Stop { .. }
+    );
+    // And its reads: one `cat-file` per repository, and a read repeated
+    // with nothing written since answered as before
+    // (`newgit_core::git::reads`). Not for what runs for long either: what
+    // it reads must be read then. Nor for the `endpoint-*` steps, which
+    // `newgit serve` runs in stores other requests write at the same time.
+    let answers = defers
+        && !matches!(
+            cli.command,
+            Command::EndpointCompose
+                | Command::EndpointAncestry
+                | Command::EndpointIndex
+                | Command::EndpointCopy
+                | Command::EndpointPull
+        );
+    if defers {
+        newgit_core::git::defer_auto_maintenance();
+    }
+    if answers {
+        newgit_core::git::reads::answer_reads();
+    }
+    let result = dispatch(cli.command);
+    if defers {
+        newgit_core::git::run_deferred_maintenance();
+    }
+    result
+}
+
+fn dispatch(command: Command) -> Result<()> {
+    match command {
         Command::Init(args) => init(args),
         Command::Spawn(args) => spawn(args),
         Command::Status { name, path, json } => status(name.as_deref(), path, json),
@@ -4253,7 +4289,13 @@ fn push_pre_receive(instance: &str) -> Result<()> {
                         exported.withheld.join(", ")
                     )
                 };
-                let next = if !export.gh_resolved {
+                let next = if !export.holds_work {
+                    // Only here from an earlier push: brought up to date with
+                    // a branch whose work there was taken away.
+                    "nothing of this push ships there now, so it is no place for a pull \
+                     request"
+                        .to_owned()
+                } else if !export.gh_resolved {
                     // `gh` resolves no target here: the work belongs to
                     // several, so each is named.
                     format!(

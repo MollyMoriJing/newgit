@@ -9,7 +9,7 @@ use crate::error::{ApiResult, HttpError};
 use super::Log;
 use super::apply::placed_of;
 use super::entry::{Change, Entry, Move, RefMove, Stamp, homes_of, stamps};
-use super::log::{head, write_entries};
+use super::log::write_entries_once;
 use super::queue::{Put, Stuck, settle};
 
 impl Log {
@@ -238,7 +238,8 @@ impl Log {
                 entry.homes.insert(home.clone(), change);
             }
         }
-        write_entries(&self.dir, tip, &[&entry])?;
-        Ok((tip + 1, head(&self.dir)?, entry))
+        let tip_commit = self.lock().tip_commit.clone();
+        let commit = write_entries_once(&self.dir, tip, Some(&tip_commit), &[&entry])?;
+        Ok((tip + 1, commit, entry))
     }
 }

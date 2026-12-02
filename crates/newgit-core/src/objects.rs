@@ -12,13 +12,14 @@
 //! commit" needs; packing and refs stay Git's.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::io::Write as _;
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::error::{NewgitError, Result};
+use crate::git::reads::{Found, Packs, Session};
 
 /// The empty tree's id, which every SHA-1 repository has.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -197,9 +198,6 @@ pub fn hash(kind: &str, body: &[u8]) -> String {
     hex(&hasher.finalize())
 }
 
-/// One `git cat-file` kept running: its stdin and its answers.
-type Batch = (Child, ChildStdin, BufReader<ChildStdout>);
-
 /// An entry's mode and object, to set at a path.
 pub type ModeId = (Vec<u8>, String);
 
@@ -207,17 +205,15 @@ pub type ModeId = (Vec<u8>, String);
 type PartsEdit = (Vec<Vec<u8>>, Option<ModeId>);
 
 /// One repository's objects: read through a long-lived `git cat-file
-/// --batch`, written in batches. Objects made here are readable at once,
-/// before they are written.
+/// --batch-command`, written in batches. Objects made here are readable at
+/// once, before they are written.
 pub struct Objects {
     repo: Utf8PathBuf,
     /// Where its loose objects go.
     objects_dir: Utf8PathBuf,
-    batch: Option<Batch>,
-    /// A `git cat-file --batch-check`, started when first asked: what a
-    /// name resolves to now, or whether an object is here, without reading
-    /// its body.
-    check: Option<Batch>,
+    /// Its own `cat-file`, started when first asked, when this process
+    /// does not share one per repository ([`crate::git::reads`]).
+    own: Option<Session>,
     commits: HashMap<String, Commit>,
     trees: HashMap<String, Vec<Entry>>,
     /// Blobs made here, readable before they are written.
@@ -334,44 +330,6 @@ fn syncs_loose_objects(config: &str) -> bool {
         })
 }
 
-/// A `git cat-file --batch` (or `--batch-check`) answer line for an object
-/// it found, `<id> <kind> <size>`: `(id, kind, size)`. Anything else is
-/// `None`: `<name> missing` and `<name> ambiguous`, which echo the name as
-/// asked, so one with spaces in it has as many fields as a found object.
-fn parse_found(line: &str) -> Option<(String, String, usize)> {
-    let line = line.strip_suffix('\n').unwrap_or(line);
-    if line.ends_with(" missing") || line.ends_with(" ambiguous") {
-        return None;
-    }
-    let mut fields = line.split(' ');
-    let (Some(id), Some(kind), Some(size), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    else {
-        return None;
-    };
-    if id.len() != 40 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    kind_name(kind)?;
-    Some((id.to_owned(), kind.to_owned(), size.parse().ok()?))
-}
-
-/// A `git cat-file` with `mode` (`--batch`, `--batch-check`) in `repo`.
-fn start_batch(repo: &Utf8Path, mode: &str) -> Result<Batch> {
-    let mut child = crate::git::command()
-        .arg("-C")
-        .arg(repo.as_str())
-        .args(["cat-file", mode])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|source| NewgitError::io(repo, source))?;
-    let stdin = child.stdin.take().expect("piped stdin");
-    let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-    Ok((child, stdin, stdout))
-}
-
 /// The entries of a tree object's body.
 fn parse_tree(body: &[u8]) -> Vec<Entry> {
     let mut entries = Vec::new();
@@ -414,8 +372,7 @@ impl Objects {
         Ok(Self {
             repo: repo.to_path_buf(),
             objects_dir,
-            batch: None,
-            check: None,
+            own: None,
             commits: HashMap::new(),
             trees: HashMap::new(),
             blobs: HashMap::new(),
@@ -438,29 +395,59 @@ impl Objects {
         self.durable = durable;
     }
 
-    /// An object's type and body, or `None` when the repository lacks it.
-    fn read_raw(&mut self, id: &str) -> Result<Option<(String, Vec<u8>)>> {
-        if self.batch.is_none() {
-            self.batch = Some(start_batch(&self.repo, "--batch")?);
-        }
-        let (_, stdin, stdout) = self.batch.as_mut().expect("started above");
-        let io = |source| NewgitError::SourceCommand {
-            command: "git cat-file --batch".to_owned(),
+    /// `ask` of this repository's `cat-file`: the one this process shares
+    /// for it, or its own. An answer that does not come is an error.
+    fn ask<R>(
+        &mut self,
+        what: &str,
+        mut ask: impl FnMut(&mut Session) -> std::io::Result<R>,
+    ) -> Result<R> {
+        let io = |source: std::io::Error| NewgitError::SourceCommand {
+            command: format!("git cat-file --batch-command ({what})"),
             stderr: format!("{source}"),
         };
-        stdin
-            .write_all(format!("{id}\n").as_bytes())
-            .and_then(|()| stdin.flush())
-            .map_err(io)?;
-        let mut header = String::new();
-        stdout.read_line(&mut header).map_err(io)?;
-        let Some((_, kind, size)) = parse_found(&header) else {
-            return Ok(None);
-        };
-        let mut body = vec![0u8; size + 1];
-        stdout.read_exact(&mut body).map_err(io)?;
-        body.truncate(size);
-        Ok(Some((kind, body)))
+        if crate::git::reads::answering() {
+            let location = ["-C".to_owned(), self.repo.to_string()];
+            if let Some(answer) = crate::git::reads::shared(&location, self.repo.as_str(), &mut ask)
+            {
+                return Ok(answer);
+            }
+        }
+        if self.own.as_mut().is_some_and(|own| !own.current()) {
+            self.own = None;
+        }
+        if self.own.is_none() {
+            let location = ["-C".to_owned(), self.repo.to_string()];
+            let packs = Packs::in_dir(self.objects_dir.join("pack").into_std_path_buf());
+            self.own = Some(
+                Session::watching(&location, packs)
+                    .map_err(|source| NewgitError::io(&self.repo, source))?,
+            );
+        }
+        let session = self.own.as_mut().expect("started above");
+        ask(session).map_err(|source| {
+            self.own = None;
+            io(source)
+        })
+    }
+
+    /// An object's type and body, or `None` when the repository lacks it.
+    fn read_raw(&mut self, id: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let shares = crate::git::reads::answering();
+        if shares
+            && id.len() == 40
+            && let Some(found) = read_before(&self.repo, &self.objects_dir, id)
+        {
+            return Ok(Some(found));
+        }
+        let out = self.ask("contents", |session| session.contents(id))?;
+        if shares
+            && id.len() == 40
+            && let Some((kind, body)) = &out
+        {
+            remember_read(&self.repo, &self.objects_dir, id, kind, body);
+        }
+        Ok(out)
     }
 
     /// Object `id`'s kind and body as stored, or `None` when the
@@ -481,21 +468,12 @@ impl Objects {
         if name.contains('\n') {
             return Ok(None);
         }
-        if self.check.is_none() {
-            self.check = Some(start_batch(&self.repo, "--batch-check")?);
-        }
-        let (_, stdin, stdout) = self.check.as_mut().expect("started above");
-        let io = |source| NewgitError::SourceCommand {
-            command: "git cat-file --batch-check".to_owned(),
-            stderr: format!("{source}"),
-        };
-        stdin
-            .write_all(format!("{name}\n").as_bytes())
-            .and_then(|()| stdin.flush())
-            .map_err(io)?;
-        let mut line = String::new();
-        stdout.read_line(&mut line).map_err(io)?;
-        Ok(parse_found(&line))
+        Ok(match self.ask("info", |session| session.info(name))? {
+            Found::Object { id, kind, size } if kind_name(&kind).is_some() => {
+                Some((id, kind, size))
+            }
+            _ => None,
+        })
     }
 
     /// Whether the repository has object `id` (of any kind), without
@@ -989,6 +967,10 @@ impl Objects {
     ///   device's flush.
     fn write_loose(&self, objects: &[(&'static str, String, Vec<u8>)]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let _writing = crate::git::reads::writing_objects();
         let io = |source| NewgitError::io(&self.objects_dir, source);
         for (kind, id, body) in objects {
             if id.len() != 40 || hash(kind, body) != *id {
@@ -1250,21 +1232,107 @@ fn temp_in_fan_out(fan_out: &Utf8Path) -> std::io::Result<tempfile::NamedTempFil
     }
 }
 
+/// Objects read from each repository by this command, while
+/// [`crate::git::reads`] answers reads: an id names its bytes, so what Git
+/// said an object is stays true for as long as the repository keeps it.
+/// Whether it still does is looked at, not guessed: one read from a pack
+/// is kept while every pack seen then is still there ([`Packs`]), one read
+/// while loose while its file is; another repository made at the same path
+/// empties it. Only what Git read out is here: an object made in an
+/// [`Objects`] and not yet written is not in the repository.
+struct ReadBefore {
+    identity: Option<crate::git::reads::Identity>,
+    packs: Packs,
+    /// By id: its kind, its bytes, and whether it was loose when read.
+    objects: HashMap<String, (String, std::sync::Arc<Vec<u8>>, bool)>,
+    bytes: usize,
+}
+
+/// How many bytes of objects [`ReadBefore`] keeps, across repositories.
+const READ_BEFORE_LIMIT: usize = 256 << 20;
+
+type ReadBefores = (HashMap<Utf8PathBuf, ReadBefore>, usize);
+
+static READ_BEFORE: std::sync::LazyLock<Mutex<ReadBefores>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn read_before_lock() -> std::sync::MutexGuard<'static, ReadBefores> {
+    READ_BEFORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What [`ReadBefore`] has of `repo` now, emptied first if the repository
+/// at that path is another one or a pack seen before is gone.
+fn read_before_of<'a>(
+    known: &'a mut ReadBefores,
+    repo: &Utf8Path,
+    objects_dir: &Utf8Path,
+) -> &'a mut ReadBefore {
+    let identity = crate::git::reads::identity(repo.as_str());
+    let fresh = || ReadBefore {
+        identity,
+        packs: Packs::in_dir(objects_dir.join("pack").into_std_path_buf()),
+        objects: HashMap::new(),
+        bytes: 0,
+    };
+    let (repos, total) = known;
+    let entry = repos.entry(repo.to_path_buf()).or_insert_with(fresh);
+    if entry.identity != identity || identity.is_none() || !entry.packs.kept() {
+        *total -= entry.bytes;
+        *entry = fresh();
+    }
+    entry
+}
+
+fn read_before(repo: &Utf8Path, objects_dir: &Utf8Path, id: &str) -> Option<(String, Vec<u8>)> {
+    let mut known = read_before_lock();
+    let entry = read_before_of(&mut known, repo, objects_dir);
+    let (kind, body, loose) = entry.objects.get(id)?;
+    if !*loose || loose_path_in(objects_dir, id).exists() {
+        return Some((kind.clone(), body.as_ref().clone()));
+    }
+    // Deleted, or packed since: asked of Git again.
+    let (_, body, _) = entry.objects.remove(id)?;
+    entry.bytes -= body.len();
+    known.1 -= body.len();
+    None
+}
+
+fn remember_read(repo: &Utf8Path, objects_dir: &Utf8Path, id: &str, kind: &str, body: &[u8]) {
+    let mut known = read_before_lock();
+    if known.1 + body.len() > READ_BEFORE_LIMIT {
+        return;
+    }
+    let loose = loose_path_in(objects_dir, id).exists();
+    let entry = read_before_of(&mut known, repo, objects_dir);
+    if entry.identity.is_none() || entry.objects.contains_key(id) {
+        return;
+    }
+    entry.bytes += body.len();
+    entry.objects.insert(
+        id.to_owned(),
+        (kind.to_owned(), std::sync::Arc::new(body.to_vec()), loose),
+    );
+    known.1 += body.len();
+}
+
+/// Where loose object `id` is under `objects_dir`.
+fn loose_path_in(objects_dir: &Utf8Path, id: &str) -> Utf8PathBuf {
+    objects_dir.join(&id[..2]).join(&id[2..])
+}
+
+/// Forget every object [`ReadBefore`] kept: the command is over.
+pub(crate) fn forget_read() {
+    *read_before_lock() = Default::default();
+}
+
 /// Which directory is at `dir` (its device and inode), if one is.
 fn dir_id(dir: &Utf8Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::metadata(dir)
         .ok()
         .map(|meta| (meta.dev(), meta.ino()))
-}
-
-impl Drop for Objects {
-    fn drop(&mut self) {
-        for (mut child, stdin, _) in [self.batch.take(), self.check.take()].into_iter().flatten() {
-            drop(stdin);
-            let _ = child.wait();
-        }
-    }
 }
 
 /// `file`'s data handed to the device: with [`flushed`] after, on disk.
@@ -1330,7 +1398,7 @@ fn git_output(repo: &Utf8Path, args: &[&str]) -> Result<String> {
 }
 
 pub(crate) fn run(
-    command: &mut Command,
+    command: &mut crate::git::GitCommand,
     description: &str,
     stdin: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
@@ -1338,29 +1406,31 @@ pub(crate) fn run(
         command: description.to_owned(),
         stderr: source.to_string(),
     };
-    command
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(spawn_error)?;
-    // Written from another thread while this one drains stdout, so a large
-    // stream cannot deadlock against Git's output.
-    let writer = stdin.map(|bytes| {
-        let mut pipe = child.stdin.take().expect("stdin was piped");
-        let bytes = bytes.to_vec();
-        std::thread::spawn(move || pipe.write_all(&bytes))
-    });
-    let output = child.wait_with_output().map_err(spawn_error)?;
-    if let Some(writer) = writer {
-        writer
-            .join()
-            .expect("stdin writer does not panic")
-            .map_err(spawn_error)?;
-    }
+    let output = match stdin {
+        // A read [`crate::git::reads`] answers starts no Git.
+        // Its output captured, as `output` does unless told otherwise.
+        None => command.stdin(Stdio::null()).output().map_err(spawn_error)?,
+        Some(bytes) => {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.spawn().map_err(spawn_error)?;
+            // Written from another thread while this one drains stdout:
+            // Git answers line by line, so writing everything first
+            // deadlocks once its output fills the pipe. The pipe drops at
+            // the end of the thread, so Git sees EOF.
+            let mut pipe = child.stdin.take().expect("stdin was piped");
+            let bytes = bytes.to_vec();
+            let writer = std::thread::spawn(move || pipe.write_all(&bytes));
+            let output = child.wait_with_output().map_err(spawn_error)?;
+            writer
+                .join()
+                .expect("stdin writer does not panic")
+                .map_err(spawn_error)?;
+            output
+        }
+    };
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -1480,23 +1550,6 @@ mod tests {
                 "{config:?}"
             );
         }
-    }
-
-    #[test]
-    fn only_a_found_object_is_found() {
-        let id = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-        assert_eq!(
-            parse_found(&format!("{id} tree 0\n")),
-            Some((id.to_owned(), "tree".to_owned(), 0))
-        );
-        // A name is echoed as asked: one with spaces has as many fields
-        // as a found object, or more.
-        assert_eq!(parse_found("no such missing\n"), None);
-        assert_eq!(parse_found("refs/heads/a b c missing\n"), None);
-        assert_eq!(parse_found("abc ambiguous\n"), None);
-        assert_eq!(parse_found(&format!("{id} blob missing\n")), None);
-        assert_eq!(parse_found(&format!("{id} blob 12 more\n")), None);
-        assert_eq!(parse_found("missing\n"), None);
     }
 
     #[test]

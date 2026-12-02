@@ -120,9 +120,9 @@ definition (`.newgit/trackers/root.toml`).
   pushing, and `--force` replaces the target branch. When the target is
   ahead with the project's own commits (a pull request merged on GitHub),
   the export brings them in first instead of refusing. A target with
-  `branches = true` also receives each instance's branch on every
-  workspace push, so `git push` then `gh pr create` opens a real pull
-  request on a newgit remote. Definitions:
+  `branches = true` also receives an instance's branch on each workspace
+  push whose work changed a tracker it ships, so `git push` then `gh pr
+  create` opens a real pull request on a newgit remote. Definitions:
   [definitions.md](../../crates/newgit/reference/definitions.md), *Export*.
 
 **Not built yet** (more in *What's Next*):
@@ -522,8 +522,37 @@ out too, so it never names a rev the remote does not have, and the first
 checkpoint after the definition lands brings it. The local record keeps
 it, so `undo` on this machine still restores it.
 
+Round trips nothing orders go at once (`crate::concurrent`, six at a
+time). Every Git fetch or push is a fresh connection to the remote, about
+five round trips before the remote does any work, so one after another
+they were most of a push over the internet. A sync checks everything it
+would send first (plaintext, stale audiences, dropped commits), then asks
+for every fork it needs at once, then every write password in one
+`credentials` request (fifty repos a request at most, as the remote takes),
+forks' and trackers' outside Git together, then pushes all of them at once;
+the checkpoint record goes up last, only after every push landed. Fetching
+each tracker's branches for a list (a merge's base, `main` for composing)
+goes the same way: each fetch writes its refs under
+`refs/newgit/fetching/<pid>-<time>/`, never another fetch's, and when all
+have come one transaction of updates alone moves them where they belong,
+all or none. Deleting the stages is a second, best-effort transaction:
+deletes take `packed-refs.lock`, which a fetch never needed, so a `gc`
+holding it leaves them for the next such fetch, which sweeps the stages of
+any newgit no longer running. A fetch that fails moves nothing, and its
+error is the one that fetch alone gives, a ref in the way included.
+`spawn --from-checkpoint` asks the read passwords of every tracker in Git
+in one request and fetches them at once; once that source has come, the
+trackers outside Git get theirs in one more request and are fetched at
+once too, so a spawn that fails never touched this machine's own tracker
+refs. What still waits on something stays in order: a fork before its
+push, every push before the record, and snapshot fetches, which rewrite the
+repo's `shallow` file, one at a time under their lock.
+
 Export targets with `branches = true` ride the same push: the instance's
-branch is exported to each target that ships a tracker its work touched, and
+branch is exported to each target that ships a tracker its work touched,
+and to each that holds the branch from an earlier push with commits the
+branch no longer has (so a reset reaches it), and to no other (a target it changed nothing of would get a branch of
+its `main` again, #495), and
 on a newgit remote the target is a workspace remote, the one `gh` resolves
 when the work belongs to it alone, so `gh pr create` opens a pull request
 there. Work that spans several targets goes to each, `gh` resolves none, and
@@ -554,7 +583,9 @@ is linked to. It cannot be combined with `--from` or `--private`.
 2. **Source:** fetch the commit of each tracker in Git from the author's fork of it
    (or the tracker's own repo, where the instance never forked it), compose
    them into the workspace's history, and clone the workspace from the
-   store as v1 does. The commit id is the author's.
+   store as v1 does. The commit id is the author's. A tracker whose commits
+   are here already (one the author did not change) is not fetched; reading
+   it is still asked of the remote.
 3. **Trackers:** resolve each tracker outside Git for *this* user (below), fetch
    the resolved revs from the tracker repos, project them into the
    workspace.
@@ -563,6 +594,10 @@ is linked to. It cannot be combined with `--from` or `--private`.
    (a `db-snapshots` rev). Dependencies install, or clone copy-on-write from
    the install store when the identity matches. Ports are allocated here and
    rendered in.
+
+The undo that finishes the spawn takes its safety checkpoint as every undo
+does, of an instance nobody has touched yet, and keeps it on this machine:
+syncing it would push every tracker the instance binds for nothing.
 
 The result is a running copy of the attempt, on this machine, with this
 user's keys, uncommitted work included. `merge` and `remove` work on it like

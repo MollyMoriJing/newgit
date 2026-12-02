@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+use crate::git::GitCommand;
+use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -31,6 +35,40 @@ const FALLBACK_IDENT: [(&str, &str); 4] = [
     ("GIT_COMMITTER_NAME", "newgit"),
     ("GIT_COMMITTER_EMAIL", "newgit@localhost"),
 ];
+
+/// What a pin names, by store and pin ref. A pin is named for its commit
+/// (`pins/<first 12 of the id>`) and only [`TrackerRepo::forget`] removes
+/// one, so the answer holds while this process runs. Asked of a capture's
+/// parent, its seal and its send, one rev was resolved eight times in a
+/// push (#325).
+static PINS: Mutex<BTreeMap<(Utf8PathBuf, String), String>> = Mutex::new(BTreeMap::new());
+
+/// Whether a commit carries a recipients record, by commit id: a commit's
+/// content never changes, so neither does the answer.
+static SEALED: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+/// A commit's tree listing, by commit id, for the commits a command reads
+/// more than once. Small ones only, and only a few.
+static LISTINGS: Mutex<BTreeMap<String, Listing>> = Mutex::new(BTreeMap::new());
+type Listing = BTreeMap<String, (String, String)>;
+const LISTING_LIMIT: usize = 4096;
+const LISTINGS_KEPT: usize = 64;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A full object id, as opposed to a rev or a ref name.
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether a `cat-file --batch-check` line names a commit.
+fn names_commit(line: &str) -> bool {
+    line.split(' ').nth(1) == Some("commit")
+}
 
 /// A tracker's repository: its history, kept in the store's tracker repo
 /// (`.newgit/local/trackers.git`) under `refs/trackers/<tracker>/`.
@@ -113,8 +151,57 @@ impl TrackerRepo {
     /// ciphertext, and whether it holds plaintext is
     /// [`Self::plaintext_in_history`]'s, from every blob.
     fn sealed(&self, commit: &str) -> bool {
-        self.resolve_object(&format!("{commit}:{RECIPIENTS_PATH}"))
-            .is_some()
+        if !is_object_id(commit) {
+            return self
+                .resolve_object(&format!("{commit}:{RECIPIENTS_PATH}"))
+                .is_some();
+        }
+        if let Some(known) = lock(&SEALED).get(commit) {
+            return *known;
+        }
+        // The commit and its record in one read: "no record" is only an
+        // answer for good once the commit is known to be here.
+        let record = format!("{commit}:{RECIPIENTS_PATH}");
+        if let Some((here, sealed)) = self.shared_reads(|session| {
+            let here = matches!(
+                session.info(commit)?,
+                crate::git::reads::Found::Object { kind, .. } if kind == "commit"
+            );
+            let sealed = !matches!(session.info(&record)?, crate::git::reads::Found::Missing);
+            Ok((here, sealed))
+        }) {
+            if here {
+                lock(&SEALED).insert(commit.to_owned(), sealed);
+            }
+            return sealed;
+        }
+        let input = format!("{commit}\n{record}\n");
+        let Ok(answer) = git_stdin(
+            &self.git_dir,
+            &["cat-file", "--batch-check"],
+            &[],
+            input.as_bytes(),
+        ) else {
+            return false;
+        };
+        let mut lines = answer.lines();
+        let here = lines.next().is_some_and(names_commit);
+        let sealed = lines.next().is_some_and(|line| !line.ends_with(" missing"));
+        if here {
+            lock(&SEALED).insert(commit.to_owned(), sealed);
+        }
+        sealed
+    }
+
+    /// `ask` of the long-lived `cat-file` this process keeps for the
+    /// repository ([`crate::git::reads`]), when it keeps one: `None` asks
+    /// Git a process of its own.
+    fn shared_reads<R>(
+        &self,
+        ask: impl FnOnce(&mut crate::git::reads::Session) -> std::io::Result<R>,
+    ) -> Option<R> {
+        let location = [format!("--git-dir={}", self.git_dir)];
+        crate::git::reads::shared(&location, self.git_dir.as_str(), ask)
     }
 
     /// Whether every file of `rev` is an age file encrypted to exactly
@@ -386,6 +473,18 @@ impl TrackerRepo {
         if oids.is_empty() {
             return Ok(out);
         }
+        let limit = usize::try_from(HEADER_BYTES).unwrap_or(usize::MAX);
+        if let Some(found) = self.shared_reads(|session| {
+            let mut found = std::collections::BTreeMap::new();
+            for oid in oids {
+                if let Some((_, start)) = session.contents_start(oid, limit)? {
+                    found.insert(oid.clone(), start);
+                }
+            }
+            Ok(found)
+        }) {
+            return Ok(found);
+        }
         let mut input = String::new();
         for oid in oids {
             input.push_str(oid);
@@ -512,6 +611,24 @@ impl TrackerRepo {
 
     /// Every entry of a commit's tree, by path: `(mode, blob)`.
     fn listing(
+        &self,
+        commit: &str,
+    ) -> Result<std::collections::BTreeMap<String, (String, String)>> {
+        if let Some(known) = lock(&LISTINGS).get(commit) {
+            return Ok(known.clone());
+        }
+        let entries = self.list_tree(commit)?;
+        if is_object_id(commit) && entries.len() <= LISTING_LIMIT {
+            let mut listings = lock(&LISTINGS);
+            if listings.len() >= LISTINGS_KEPT {
+                listings.clear();
+            }
+            listings.insert(commit.to_owned(), entries.clone());
+        }
+        Ok(entries)
+    }
+
+    fn list_tree(
         &self,
         commit: &str,
     ) -> Result<std::collections::BTreeMap<String, (String, String)>> {
@@ -728,7 +845,7 @@ impl TrackerRepo {
     }
 
     pub fn has_rev(&self, rev: &str) -> bool {
-        self.resolve(&self.pin_ref(rev)).is_some()
+        self.commit_for(rev).is_ok()
     }
 
     /// The tree a rev holds: what "same content" compares, now that equal
@@ -1283,11 +1400,18 @@ impl TrackerRepo {
     }
 
     fn commit_for(&self, rev: &str) -> Result<String> {
-        self.resolve(&self.pin_ref(rev))
+        let pin = (self.git_dir.clone(), self.pin_ref(rev));
+        if let Some(commit) = lock(&PINS).get(&pin) {
+            return Ok(commit.clone());
+        }
+        let commit = self
+            .resolve(&pin.1)
             .ok_or_else(|| NewgitError::NoSnapshot {
                 tracker: self.tracker.clone(),
                 rev: rev.to_owned(),
-            })
+            })?;
+        lock(&PINS).insert(pin, commit.clone());
+        Ok(commit)
     }
 
     /// [`Self::commit_for`], or any commit this store has by name or id
@@ -1353,6 +1477,7 @@ impl TrackerRepo {
     /// Forget a rev: drop its pin and its materialized copy. Its objects go
     /// at the next [`prune_unreferenced`] unless a branch still reaches them.
     pub fn forget(&self, rev: &str) -> Result<()> {
+        lock(&PINS).remove(&(self.git_dir.clone(), self.pin_ref(rev)));
         git(&self.git_dir, &["update-ref", "-d", &self.pin_ref(rev)])?;
         let dir = self.checkouts.join(rev);
         if dir.exists() {
@@ -1732,6 +1857,7 @@ fn update_held_sealed<T>(
         .map_err(|source| NewgitError::io(&lock_path, source))?;
     lock.lock()
         .map_err(|source| NewgitError::io(&lock_path, source))?;
+    crate::git::reads::lock_taken();
     let mut held = read_held_sealed(&file)?;
     let (changed, out) = change(&mut held);
     if changed {
@@ -1979,10 +2105,14 @@ fn trimmed(output: &[u8]) -> String {
     String::from_utf8_lossy(output).trim().to_owned()
 }
 
-fn command(git_dir: &Utf8Path, args: &[&str], env: &[(String, String)]) -> Command {
+fn command(git_dir: &Utf8Path, args: &[&str], env: &[(String, String)]) -> GitCommand {
+    let location = format!("--git-dir={git_dir}");
+    let mut noted = vec![location.as_str()];
+    noted.extend_from_slice(args);
+    crate::git::note_maintenance(&noted);
     let mut command = crate::git::command();
     command
-        .arg(format!("--git-dir={git_dir}"))
+        .arg(location)
         .args(args)
         .envs(env.iter().map(|(key, value)| (key, value)));
     command
@@ -1992,36 +2122,36 @@ fn describe(args: &[&str]) -> String {
     format!("git {}", args.join(" "))
 }
 
-fn run(command: &mut Command, description: &str, stdin: Option<&[u8]>) -> Result<Vec<u8>> {
+fn run(command: &mut GitCommand, description: &str, stdin: Option<&[u8]>) -> Result<Vec<u8>> {
     let spawn_error = |source: std::io::Error| NewgitError::SourceCommand {
         command: description.to_owned(),
         stderr: source.to_string(),
     };
-    command
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(spawn_error)?;
-    // Written from another thread while this one drains stdout: Git answers
-    // line by line, so writing everything first deadlocks once its output
-    // fills the pipe. The pipe drops at the end of the thread, so Git sees
-    // EOF.
-    let writer = stdin.map(|bytes| {
-        let mut pipe = child.stdin.take().expect("stdin was piped");
-        let bytes = bytes.to_vec();
-        std::thread::spawn(move || pipe.write_all(&bytes))
-    });
-    let output = child.wait_with_output().map_err(spawn_error)?;
-    if let Some(writer) = writer {
-        writer
-            .join()
-            .expect("stdin writer does not panic")
-            .map_err(spawn_error)?;
-    }
+    let output = match stdin {
+        // A read [`crate::git::reads`] answers starts no Git.
+        // Its output captured, as `output` does unless told otherwise.
+        None => command.stdin(Stdio::null()).output().map_err(spawn_error)?,
+        Some(bytes) => {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.spawn().map_err(spawn_error)?;
+            // Written from another thread while this one drains stdout:
+            // Git answers line by line, so writing everything first
+            // deadlocks once its output fills the pipe. The pipe drops at
+            // the end of the thread, so Git sees EOF.
+            let mut pipe = child.stdin.take().expect("stdin was piped");
+            let bytes = bytes.to_vec();
+            let writer = std::thread::spawn(move || pipe.write_all(&bytes));
+            let output = child.wait_with_output().map_err(spawn_error)?;
+            writer
+                .join()
+                .expect("stdin writer does not panic")
+                .map_err(spawn_error)?;
+            output
+        }
+    };
     if output.status.success() {
         Ok(output.stdout)
     } else {
