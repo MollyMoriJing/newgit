@@ -4,4 +4,5 @@ paths = ["."]
 git = true
 priority = -1
 export = { url = "github.com/Spheroman/t3code", branch = "newgit", branches = true }
+upstream = "github.com/pingdotgg/t3code"
 resources = ["t3code-deps"]
