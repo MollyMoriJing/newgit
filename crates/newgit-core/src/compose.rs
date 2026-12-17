@@ -1561,6 +1561,10 @@ struct Splitter<'a> {
     /// as far back as this split (or the first commit before it) reaches:
     /// a fork stays held to an upstream after a commit drops `from`.
     forks: HashMap<String, Vec<crate::tracker::EarlierFork>>,
+    /// While a view commit an upstream merge left (#489) is split again:
+    /// the tracker it moves, and the upstream's tip its earlier root commit
+    /// pinned it at. Its part is that tip, not a commit made beside it.
+    upstream_pin: Option<(String, String)>,
 }
 
 /// One tracker's part of a view commit, split.
@@ -1665,6 +1669,7 @@ impl<'a> Splitter<'a> {
             noted: Vec::new(),
             sign: HashMap::new(),
             forks: HashMap::new(),
+            upstream_pin: None,
         }
     }
 
@@ -1880,6 +1885,18 @@ impl<'a> Splitter<'a> {
             ))
             .into());
         }
+        // The upstream's side of a merge, split again because a parent's
+        // root commit changed (the remote settled it): its pin is the
+        // upstream's tip, as when newgit made it. Split as any commit, its
+        // part would be a new commit on the old pin holding the upstream's
+        // whole tree, and the merge would pin that instead of the tip.
+        self.upstream_pin = None;
+        if let Some(tracker) = upstream_merge_side(&commit.message)
+            && let Some(earlier) = self.root_of(view)?
+            && let Some(pin) = pin_at(self.objects, &earlier, &tracker)
+        {
+            self.upstream_pin = Some((tracker, pin));
+        }
         let definitions = self.flattened(&commit.tree, Utf8Path::new("."))?;
         let mut earlier = self.options.forks_before.to_vec();
         for parent in &commit.parents {
@@ -1896,8 +1913,9 @@ impl<'a> Splitter<'a> {
 
         let mut made_here: Vec<(String, String)> = Vec::new();
         let root = self.options.root.to_owned();
-        let (own, pins) =
-            self.split_part(&commit, &root, &commit.tree, &parents, &mut made_here)?;
+        let split = self.split_part(&commit, &root, &commit.tree, &parents, &mut made_here);
+        self.upstream_pin = None;
+        let (own, pins) = split?;
         let tree = self.with_pins(&own, &pins)?;
 
         // The message goes on the commit that holds the work: the root when
@@ -2358,6 +2376,14 @@ impl<'a> Splitter<'a> {
                 continue;
             }
             let part_tree = part.clone().unwrap_or_else(|| EMPTY_TREE.to_owned());
+            if let Some((upstream, pin)) = self.upstream_pin.clone()
+                && upstream == id
+                && self.objects.has_commit(&pin)?
+                && self.view_tree_of(&pin)? == part_tree
+            {
+                pins.insert(child.name.clone(), pin);
+                continue;
+            }
             let mut reused = None;
             for pin in &before {
                 if self.view_tree_of(pin)? != part_tree {
