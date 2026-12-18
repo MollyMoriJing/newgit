@@ -124,7 +124,7 @@ fn a_push_too_big_for_the_remote_goes_in_steps() {
         &tip,
         "refs/heads/main",
         None,
-        None,
+        &None::<&str>,
     )
     .expect("pushed in steps");
 
@@ -157,7 +157,7 @@ fn a_push_the_remote_takes_whole_is_not_split() {
         &tip,
         "refs/heads/main",
         None,
-        None,
+        &None::<&str>,
     )
     .expect("pushed");
     assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), tip);
@@ -250,7 +250,7 @@ fn a_commit_the_remote_will_not_take_has_its_large_files_sent_ahead() {
         &tip,
         "refs/heads/main",
         None,
-        None,
+        &None::<&str>,
     )
     .expect("pushed, the large files ahead");
 
@@ -279,7 +279,7 @@ fn a_plain_push_too_big_for_the_remote_goes_in_steps() {
         &["-C", repo.as_str()],
         remote.as_str(),
         &[format!("+{tip}:refs/heads/main")],
-        None,
+        &None::<&str>,
     )
     .expect("pushed in steps");
 

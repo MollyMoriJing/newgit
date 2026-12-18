@@ -1083,7 +1083,12 @@ impl BranchManager {
         // [`Self::refuse_plaintext_push`]).
         self.refuse_plaintext_push(definition, &[pin.as_str(), rev], None)?;
         let pushing = super::tracker_push_location(&location, definition);
-        GitSource::push_refs(&pushing, &url, &[format!("{pin}:{pin}")], Some(&auth))?;
+        GitSource::push_refs(
+            &pushing,
+            &url,
+            &[format!("{pin}:{pin}")],
+            &Some(auth.as_str()),
+        )?;
         // A fork's repo is made by its first write, which the pin just was,
         // and it starts at its upstream's `main` (#437): that is the `main`
         // to lease on, and to hold `rev` to, not none.
@@ -1099,7 +1104,7 @@ impl BranchManager {
             &lane.full(rev)?,
             "refs/heads/main",
             theirs.as_deref(),
-            Some(&auth),
+            &Some(auth.as_str()),
         )?;
         // The remote has it now.
         if let Some(landing) = self.remote_main_refs(&definition.name) {

@@ -134,8 +134,15 @@ export function isChecking(answer: unknown): answer is Checking {
  */
 const OBJECTS_MAX_BYTES = 90 * 1024 * 1024;
 
-/** A merge's write passwords last this long: pushing the trackers' commits to landing refs. */
-const MERGE_PUSH_SECONDS = 10 * 60;
+/**
+ * A merge's write passwords last this long: pushing the trackers' commits to
+ * landing refs. A merge whose pack is past `OBJECTS_MAX_BYTES` pushes a whole
+ * history in steps (t3code's sync with its upstream took over fifteen
+ * minutes), and nothing can renew them part way, so they last as long as a
+ * merge's pushes may run. Within `MERGE_PENDING_SECONDS`, so none outlives the
+ * merge it is for; each is revoked when the merge lands.
+ */
+const MERGE_PUSH_SECONDS = 60 * 60;
 /**
  * A merge begun is remembered this long: its pushes, then the remote's
  * check of its index (the first time a large history is there, many

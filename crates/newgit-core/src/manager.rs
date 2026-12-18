@@ -13553,7 +13553,7 @@ impl BranchManager {
                 &["-C", root.as_str()],
                 seed.credential.remote.as_deref().unwrap_or_default(),
                 &[format!("+{commit}:refs/heads/main")],
-                Some(&basic_auth_header(&seed.credential)),
+                &Some(basic_auth_header(&seed.credential).as_str()),
             )?;
         }
         client.create_branch(&key, "main", &list)?;
@@ -13906,7 +13906,7 @@ impl BranchManager {
                         commit,
                         target,
                         lease,
-                        Some(&basic_auth_header(auth)),
+                        &Some(basic_auth_header(auth).as_str()),
                     )
                 })
             };
@@ -14613,12 +14613,13 @@ impl BranchManager {
                 .clone()
                 .or_else(|| credential.remote.clone())
                 .unwrap_or_default();
-            GitSource::push_refs(
-                &location,
-                &url,
-                &send.refspecs,
-                Some(&basic_auth_header(credential)),
-            )
+            // Asked for again part way when it is about to lapse: a fork's
+            // first push can carry a whole history, in steps, for longer
+            // than one credential lasts.
+            let auth = crate::remote::RenewedCredential::new(credential.clone(), || {
+                remote.credential(project, &send.repo, Scope::Write)
+            });
+            GitSource::push_refs(&location, &url, &send.refspecs, &auth)
         };
         let mut pushed = crate::concurrent::each(&going, push);
         // A snapshot clone's push the remote refused for its shallow history:

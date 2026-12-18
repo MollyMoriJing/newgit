@@ -119,6 +119,51 @@ pub struct RepoCredential {
     pub capped: Option<String>,
 }
 
+/// How long before a credential expires [`RenewedCredential`] asks for
+/// another: longer than one step of a push takes, so none starts on a
+/// password that lapses before it is done. Shorter than the ten minutes left
+/// below which newgit.dev stops handing back the password it minted last, so
+/// asking again gets a new one.
+pub const RENEW_BEFORE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// A credential for one repo that is asked for again (`renew`) once it is
+/// within [`RENEW_BEFORE`] of expiring: what a push of a large history uses,
+/// which runs longer than one credential lasts.
+pub struct RenewedCredential<'a> {
+    held: std::sync::Mutex<RepoCredential>,
+    renew: Box<dyn Fn() -> Result<RepoCredential> + Sync + 'a>,
+}
+
+impl<'a> RenewedCredential<'a> {
+    pub fn new(
+        credential: RepoCredential,
+        renew: impl Fn() -> Result<RepoCredential> + Sync + 'a,
+    ) -> Self {
+        RenewedCredential {
+            held: std::sync::Mutex::new(credential),
+            renew: Box::new(renew),
+        }
+    }
+}
+
+impl crate::source::PushAuth for RenewedCredential<'_> {
+    fn header(&self) -> Result<Option<String>> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An expiry newgit cannot read is left to the remote to judge.
+        let lapsing = chrono::DateTime::parse_from_rfc3339(&held.expires_at).is_ok_and(|at| {
+            let left = at.with_timezone(&chrono::Utc) - chrono::Utc::now();
+            left.to_std().map_or(true, |left| left < RENEW_BEFORE)
+        });
+        if lapsing {
+            *held = (self.renew)()?;
+        }
+        Ok(Some(basic_auth_header(&held)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteInstance {
