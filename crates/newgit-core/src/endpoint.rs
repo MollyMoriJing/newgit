@@ -965,7 +965,7 @@ pub fn copy_repo(plan: &CopyPlan) -> Result<CopyAnswer> {
         &strs(&plan.to.at(&[&git_dir])),
         &plan.to.url,
         &refspecs,
-        Some(&plan.to.auth),
+        &Some(plan.to.auth.as_str()),
     )?;
     Ok(CopyAnswer { branches })
 }
@@ -1385,7 +1385,7 @@ fn land(plan: &PullPlan, store: &Utf8Path) -> Result<PullAnswer> {
             commit,
             &crate::remote::landing_ref(commit),
             None,
-            Some(&source.auth),
+            &Some(source.auth.as_str()),
         )
     };
     land_at(ROOT_TRACKER, &root)?;

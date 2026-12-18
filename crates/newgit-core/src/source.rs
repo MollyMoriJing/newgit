@@ -1588,8 +1588,9 @@ impl RefUpdate {
 }
 
 impl GitSource {
-    /// `git <location> push <url> <refspecs>`, authenticated with `auth` (an
-    /// `Authorization` header). `location` is `-C <repo>` or `--git-dir=…`.
+    /// `git <location> push <url> <refspecs>`, authenticated with the
+    /// `Authorization` header `auth` gives each `git push` it is made of.
+    /// `location` is `-C <repo>` or `--git-dir=…`.
     ///
     /// A push the remote refuses for its size, or drops, goes in steps: each
     /// refspec's commit is staged as [`Self::push_leased`] stages one, then
@@ -1598,7 +1599,7 @@ impl GitSource {
         location: &[&str],
         url: &str,
         refspecs: &[String],
-        auth: Option<&str>,
+        auth: &dyn PushAuth,
     ) -> Result<()> {
         let error = match Self::push_once(location, url, refspecs, auth) {
             Ok(()) => return Ok(()),
@@ -1633,12 +1634,13 @@ impl GitSource {
         location: &[&str],
         url: &str,
         refspecs: &[String],
-        auth: Option<&str>,
+        auth: &dyn PushAuth,
     ) -> Result<()> {
         let mut args: Vec<&str> = location.to_vec();
         args.extend(["push", "--quiet", "--", url]);
         args.extend(refspecs.iter().map(String::as_str));
-        run_git_env(&args, &auth_env(auth)).map(|_| ())
+        let header = auth.header()?;
+        run_git_env(&args, &auth_env(header.as_deref())).map(|_| ())
     }
 
     /// Push `commit` to `branch` at `url`, moving it only if it is still
@@ -1650,7 +1652,7 @@ impl GitSource {
         commit: &str,
         branch: &str,
         expected: Option<&str>,
-        auth: Option<&str>,
+        auth: &dyn PushAuth,
     ) -> Result<()> {
         let refspec = format!("{commit}:{branch}");
         let attempt = |lease: &str| {
@@ -1664,7 +1666,8 @@ impl GitSource {
                 url,
                 refspec.as_str(),
             ]);
-            run_git_env(&args, &auth_env(auth)).map(|_| ())
+            let header = auth.header()?;
+            run_git_env(&args, &auth_env(header.as_deref())).map(|_| ())
         };
         match attempt(expected.unwrap_or("")) {
             Ok(()) => Ok(()),
@@ -1709,7 +1712,7 @@ impl GitSource {
         url: &str,
         commit: &str,
         since: Option<&str>,
-        auth: Option<&str>,
+        auth: &dyn PushAuth,
     ) -> Result<()> {
         let git = |args: &[&str], input: Option<&str>| -> Result<String> {
             let mut full: Vec<&str> = location.to_vec();
@@ -1786,7 +1789,7 @@ impl GitSource {
         url: &str,
         commit: &str,
         base: Option<&str>,
-        auth: Option<&str>,
+        auth: &dyn PushAuth,
         size: f64,
         limit: f64,
     ) -> Result<()> {
@@ -1816,7 +1819,7 @@ impl GitSource {
         url: &str,
         commit: &str,
         bases: &[&str],
-        auth: Option<&str>,
+        auth: &dyn PushAuth,
         size: f64,
         limit: f64,
         staging: &str,
@@ -2416,6 +2419,22 @@ fn config_env_after(count: Option<&str>, config: &[(&str, &str)]) -> Vec<(String
 /// Git config for one command, carrying an `Authorization` header. Passed in
 /// the environment rather than as `-c` so the password never appears in the
 /// process list; the credential helper is cleared so nothing caches it.
+/// What a push authenticates with: the `Authorization` header to send,
+/// asked for again before each `git push` a push is made of. A push of a
+/// large history goes in steps for longer than one credential lasts
+/// (newgit.dev's write passwords last fifteen minutes), so a credential that
+/// renews itself here keeps every step authenticated.
+pub trait PushAuth: Sync {
+    fn header(&self) -> Result<Option<String>>;
+}
+
+/// A header that does not change: `None` for a push that needs none.
+impl PushAuth for Option<&str> {
+    fn header(&self) -> Result<Option<String>> {
+        Ok(self.map(ToOwned::to_owned))
+    }
+}
+
 pub fn auth_env(auth: Option<&str>) -> Vec<(String, String)> {
     let Some(header) = auth else {
         return Vec::new();

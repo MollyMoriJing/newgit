@@ -115,7 +115,7 @@ fn a_copy_gets_through_a_remote_that_drops_steps() {
         &["-C", repo.as_str()],
         remote.as_str(),
         &["+refs/heads/main:refs/heads/main".to_owned()],
-        None,
+        &None::<&str>,
     )
     .expect("pushed in steps through the drops");
 

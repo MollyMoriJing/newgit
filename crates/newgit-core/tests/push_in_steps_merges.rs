@@ -156,7 +156,7 @@ fn a_leased_push_steps_through_a_merge_too_big_for_one_push() {
         &tip,
         "refs/heads/main",
         None,
-        None,
+        &None::<&str>,
     )
     .expect("pushed in steps");
     assert_arrived(&remote, &repo, &tip);
@@ -173,7 +173,7 @@ fn a_copy_steps_through_a_merge_too_big_for_one_push() {
         &["-C", repo.as_str()],
         remote.as_str(),
         &["+refs/heads/main:refs/heads/main".to_owned()],
-        None,
+        &None::<&str>,
     )
     .expect("pushed in steps");
     assert_arrived(&remote, &repo, &tip);
