@@ -254,9 +254,12 @@ impl Stores {
                 &strs(&source.at(&[&format!("--git-dir={}", self.whole)])),
                 &source.url,
                 &[
-                    format!("+refs/heads/*:refs/trackers/{tracker}/heads/*"),
-                    format!("+refs/newgit/landing/*:refs/trackers/{tracker}/landing/*"),
-                ],
+                    branches_into(&format!("refs/trackers/{tracker}/heads/")).as_slice(),
+                    &[format!(
+                        "+refs/newgit/landing/*:refs/trackers/{tracker}/landing/*"
+                    )],
+                ]
+                .concat(),
                 Some(&source.auth),
             )?;
             let (reachable, absent): (Vec<String>, Vec<String>) = commits
@@ -366,7 +369,7 @@ pub fn compose_view(plan: &Plan) -> Result<Utf8PathBuf> {
         GitSource::fetch_refs(
             &strs(&source.at(&[&format!("--git-dir={}", stores.whole)])),
             &source.url,
-            &[format!("+refs/heads/*:refs/trackers/{root}/heads/*")],
+            &branches_into(&format!("refs/trackers/{root}/heads/")),
             Some(&source.auth),
         )?;
         held.extend(tracker_histories(&stores.whole, [root.to_owned()].iter()));
@@ -785,6 +788,20 @@ fn init_store(store: &Utf8Path) -> Result<()> {
     renamed.map_err(|source| NewgitError::io(store, source))
 }
 
+/// The refspecs that fetch every branch of a repo to `into` (ending `/`):
+/// every one but the scratch branches a stepped push stages on
+/// (`newgit-staging*`), which are nobody's branch. A push cut off part way
+/// leaves them behind: once t3code's repo held one partway into its
+/// upstream's history, Artifacts answered every merge check's shallow fetch
+/// of its branches with an HTTP 500. With `fetch.prune`, one fetched before
+/// is pruned.
+fn branches_into(into: &str) -> Vec<String> {
+    vec![
+        format!("+refs/heads/*:{into}*"),
+        format!("^{}*", crate::source::STAGING_REF),
+    ]
+}
+
 pub fn check_ancestry(plan: &AncestryPlan) -> Result<Vec<AncestryAnswer>> {
     let store = plan.dir.join("trackers.git");
     std::fs::create_dir_all(&plan.dir).map_err(|source| NewgitError::io(&plan.dir, source))?;
@@ -802,10 +819,7 @@ pub fn check_ancestry(plan: &AncestryPlan) -> Result<Vec<AncestryAnswer>> {
         GitSource::fetch_refs(
             &strs(&source.at(&[&git_dir, "-c", "fetch.prune=true"])),
             &source.url,
-            &[format!(
-                "+refs/heads/*:refs/trackers/{}/heads/*",
-                check.tracker
-            )],
+            &branches_into(&format!("refs/trackers/{}/heads/", check.tracker)),
             Some(&source.auth),
         )?;
         let in_repo = |commit: &str| in_tracker(&store, &check.tracker, commit);
@@ -855,9 +869,12 @@ pub fn check_index(plan: &IndexPlan) -> Result<IndexAnswer> {
             &source.url,
             // A merge's root commit waits at its landing ref until it lands.
             &[
-                format!("+refs/heads/*:refs/trackers/{ROOT_TRACKER}/heads/*"),
-                format!("+refs/newgit/landing/*:refs/trackers/{ROOT_TRACKER}/landing/*"),
-            ],
+                branches_into(&format!("refs/trackers/{ROOT_TRACKER}/heads/")).as_slice(),
+                &[format!(
+                    "+refs/newgit/landing/*:refs/trackers/{ROOT_TRACKER}/landing/*"
+                )],
+            ]
+            .concat(),
             Some(&source.auth),
         )?;
     }
@@ -933,7 +950,7 @@ pub fn copy_repo(plan: &CopyPlan) -> Result<CopyAnswer> {
     GitSource::fetch_refs(
         &strs(&plan.from.at(&[&git_dir, "-c", "fetch.prune=true"])),
         &plan.from.url,
-        &[format!("+refs/heads/*:{prefix}*")],
+        &branches_into(&prefix),
         Some(&plan.from.auth),
     )?;
     let listing = run_git_env(
@@ -1070,7 +1087,7 @@ pub fn pull_mirror(plan: &PullPlan) -> Result<PullAnswer> {
         GitSource::fetch_refs(
             &strs(&source.at(&[&git_dir, "-c", "fetch.prune=true"])),
             &source.url,
-            &[format!("+refs/heads/*:refs/trackers/{tracker}/heads/*")],
+            &branches_into(&format!("refs/trackers/{tracker}/heads/")),
             Some(&source.auth),
         )?;
     }

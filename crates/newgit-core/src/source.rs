@@ -2659,7 +2659,7 @@ const SNAPSHOT_BATCH: usize = 256;
 
 /// Where a push too big for the remote is staged step by step, deleted
 /// once the real push lands.
-const STAGING_REF: &str = "refs/heads/newgit-staging";
+pub(crate) const STAGING_REF: &str = "refs/heads/newgit-staging";
 
 /// Where a source template keeps the refs it carries for workspaces (see
 /// [`GitSource::clone_via_template`]), each under its store name.
