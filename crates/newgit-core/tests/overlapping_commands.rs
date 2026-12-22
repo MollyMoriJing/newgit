@@ -292,6 +292,42 @@ fn a_record_being_rewritten_is_never_read_half_written() {
     assert_eq!(names, vec!["x.toml"]);
 }
 
+/// A record removed while another command lists the records is not an
+/// error for that command: `remove` archives the record by renaming it, so
+/// it can vanish between the listing and the read. The instance is gone,
+/// and the listing goes on without it. A `stop --evict` racing a `remove`
+/// of another instance used to fail reading the removed one's record.
+#[test]
+fn a_record_removed_while_records_are_listed_is_skipped() {
+    let (_guard, temp) = tempdir();
+    let store = setup(&temp);
+    let root = store.paths().project_root.clone();
+    manager_at(&root).spawn("x", None).expect("spawn x");
+    manager_at(&root).spawn("y", None).expect("spawn y");
+    let record = store.paths().branches.join("y.toml");
+    let aside = temp.join("y.toml.aside");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let remover = thread::spawn(move || {
+        for _ in 0..2000 {
+            std::fs::rename(&record, &aside).expect("archive");
+            std::fs::rename(&aside, &record).expect("restore");
+        }
+        done_tx.send(()).expect("send");
+    });
+
+    let mut loads = 0;
+    while done_rx.try_recv().is_err() {
+        let branches = store
+            .load_branches()
+            .unwrap_or_else(|error| panic!("load {loads} failed: {error}"));
+        assert!(branches.iter().any(|branch| branch.name == "x"));
+        loads += 1;
+    }
+    remover.join().expect("remover");
+    assert!(loads > 0);
+}
+
 /// A hook run under the lock is told which instance is locked, with the
 /// token the lock file holds while it is, so a `newgit` it starts can refuse
 /// rather than wait for its ancestor. A `newgit run` command holds no lock
