@@ -90,6 +90,10 @@ impl RealDirMaterializer {
         }
         if let Some(parent) = branch.workspace_path.parent() {
             create_dir_all(parent)?;
+            // The workspace root: marking it covers every workspace and the
+            // source template under it, and backfills a root that predates
+            // the mark.
+            crate::backup::exclude_from_backup(parent);
         }
         let Some(template) = &self.source_template else {
             source.clone_to(&branch.source_ref, &branch.workspace_path, sparse)?;
