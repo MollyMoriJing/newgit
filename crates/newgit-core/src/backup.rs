@@ -8,9 +8,12 @@
 //!
 //! The mark is the extended attribute that `tmutil addexclusion` (without
 //! `-p`) writes. Excluding a directory excludes everything under it, and the
-//! mark moves with the directory, so it belongs on the root that holds the
-//! derived state, not on every entry under it. Setting it directly costs one
-//! syscall where `tmutil` would cost a process.
+//! mark moves with the directory. So the default workspace root, which is
+//! newgit's own, is marked once for every workspace under it. A configured
+//! `[workspace] root` might hold the user's own work and is never marked;
+//! each workspace and source template newgit creates under it is instead.
+//! Setting it directly costs one syscall where `tmutil` would cost a
+//! process.
 //!
 //! What a workspace holds that hasn't been captured yet is not in a backup
 //! either; checkpoints live in the store under the project root, which is.
